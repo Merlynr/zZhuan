@@ -1,12 +1,41 @@
 timezone = "Asia/Shanghai"
 db_path = "./data/zzhuan.db"
+enable_background_workers = false
+
+[retry_policy]
+max_attempts = 3
+base_delay_seconds = 1.0
+max_delay_seconds = 60.0
+backoff_factor = 2.0
+
+[stock_web]
+enabled = false
+base_url = "https://stock-web.example.invalid"
+token_env = "STOCK_WEB_TOKEN"
+interval_seconds = 60.0
+
+[helloman]
+enabled = false
+base_url = "https://helloman.example.invalid"
+token_env = "HELLOMAN_TOKEN"
+interval_seconds = 60.0
+
+[[telegram_bots]]
+alias = "ops-bot"
+token_env = "TELEGRAM_BOT_TOKEN_OPS"
+chat_id = "-1001234567890"
+topic_id = 42
+
+[[webhook_targets]]
+name = "sim-webhook"
+url = "https://example.invalid/webhook"
 
 [[credentials]]
 name = "sim-app"
 token_env = "ZZHUAN_TOKEN_SIM_APP"
-allowed_write_sources = ["sim-app"]
+allowed_write_sources = ["sim-app", "stock-web", "helloman"]
 allowed_read_sources = ["*"]
-scopes = ["events:write", "events:read", "deliveries:read"]
+scopes = ["events:write", "events:read", "deliveries:read", "deliveries:write"]
 
 [[forward_rules]]
 name = "sim-webhook"
@@ -14,3 +43,4 @@ sources = ["sim-app"]
 levels = ["warn", "error", "critical"]
 target_type = "webhook"
 target_name = "https://example.invalid/webhook"
+

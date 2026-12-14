@@ -4,18 +4,28 @@ import hashlib
 import json
 import sqlite3
 import threading
+from collections.abc import Callable
 from datetime import date, datetime, time, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
-from zzhuan.config import ForwardRule
+if TYPE_CHECKING:
+    from zzhuan.config import ForwardRule
 
 
 class EventConflictError(Exception):
     """Raised when the same (source, source_event_id) is submitted with different content."""
+
+
+class DeliveryNotFoundError(Exception):
+    """Raised when a delivery record does not exist."""
+
+
+class DeliveryConflictError(Exception):
+    """Raised when a delivery state transition is invalid for its current status."""
 
 
 class EventIn(BaseModel):
@@ -209,6 +219,80 @@ class Database:
                 """
             )
 
+    def _insert_event_in_tx(
+        self,
+        event: EventIn,
+        matched_rules: list[ForwardRule],
+        now_iso: str,
+    ) -> tuple[EventOut, bool, int]:
+        occurred_iso, occurred_ts = _normalize_occurred_at(event.occurred_at)
+        payload_hash = _compute_payload_hash(event, occurred_iso)
+        detail_json = json.dumps(event.detail, ensure_ascii=False, separators=(",", ":"))
+
+        existing = self._conn.execute(
+            "SELECT * FROM events WHERE source = ? AND source_event_id = ?",
+            (event.source, event.source_event_id),
+        ).fetchone()
+
+        if existing is not None:
+            if existing["payload_hash"] != payload_hash:
+                raise EventConflictError(
+                    f"Event conflict for ({event.source}, {event.source_event_id})"
+                )
+            return _row_to_event(existing), False, 0
+
+        cur = self._conn.execute(
+            """
+            INSERT INTO events (
+                source, source_event_id, event_type, occurred_at, occurred_ts,
+                summary, level, visibility, detail_json, schema_version,
+                payload_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.source,
+                event.source_event_id,
+                event.event_type,
+                occurred_iso,
+                occurred_ts,
+                event.summary,
+                event.level,
+                event.visibility,
+                detail_json,
+                event.schema_version,
+                payload_hash,
+                now_iso,
+            ),
+        )
+        event_id = cur.lastrowid
+
+        deliveries_created = 0
+        for rule in matched_rules:
+            delivery_key = f"{event_id}:{rule.name}"
+            self._conn.execute(
+                """
+                INSERT INTO deliveries (
+                    delivery_key, event_id, target_type, target_name,
+                    status, attempts, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                """,
+                (
+                    delivery_key,
+                    event_id,
+                    rule.target_type,
+                    rule.target_name,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            deliveries_created += 1
+
+        row = self._conn.execute(
+            "SELECT * FROM events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+        return _row_to_event(row), True, deliveries_created
+
     def ingest_event(
         self,
         event: EventIn,
@@ -218,79 +302,250 @@ class Database:
 
         Returns (event_out, created, deliveries_created).
         """
-        occurred_iso, occurred_ts = _normalize_occurred_at(event.occurred_at)
-        payload_hash = _compute_payload_hash(event, occurred_iso)
-        detail_json = json.dumps(event.detail, ensure_ascii=False, separators=(",", ":"))
         now_iso = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = self._insert_event_in_tx(event, matched_rules, now_iso)
+                self._conn.execute("COMMIT")
+                return result
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_event_by_id(self, event_id: int) -> EventOut | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+        return _row_to_event(row) if row is not None else None
+
+    def get_sync_cursor(self, source: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT source, cursor, last_success_at, status, error_message, updated_at
+                FROM sync_cursors
+                WHERE source = ?
+                """,
+                (source,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def ingest_batch_with_cursor(
+        self,
+        source: str,
+        events: list[EventIn],
+        cursor: str | None,
+        matched_rules_fn: Callable[[EventIn], list[ForwardRule]] | None = None,
+        *,
+        create_deliveries: bool = True,
+        status: str = "ok",
+        error_message: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically save a batch of events and update sync_cursors in one transaction."""
+        now_iso = _utc_now_iso()
+        last_success_at = now_iso if status == "ok" else None
+        created_count = 0
+        dedup_count = 0
+        deliveries_created = 0
 
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                existing = self._conn.execute(
-                    "SELECT * FROM events WHERE source = ? AND source_event_id = ?",
-                    (event.source, event.source_event_id),
-                ).fetchone()
-
-                if existing is not None:
-                    if existing["payload_hash"] != payload_hash:
-                        raise EventConflictError(
-                            f"Event conflict for ({event.source}, {event.source_event_id})"
-                        )
-                    self._conn.execute("COMMIT")
-                    return _row_to_event(existing), False, 0
-
-                cur = self._conn.execute(
-                    """
-                    INSERT INTO events (
-                        source, source_event_id, event_type, occurred_at, occurred_ts,
-                        summary, level, visibility, detail_json, schema_version,
-                        payload_hash, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        event.source,
-                        event.source_event_id,
-                        event.event_type,
-                        occurred_iso,
-                        occurred_ts,
-                        event.summary,
-                        event.level,
-                        event.visibility,
-                        detail_json,
-                        event.schema_version,
-                        payload_hash,
-                        now_iso,
-                    ),
-                )
-                event_id = cur.lastrowid
-
-                deliveries_created = 0
-                for rule in matched_rules:
-                    delivery_key = f"{event_id}:{rule.name}"
-                    self._conn.execute(
-                        """
-                        INSERT INTO deliveries (
-                            delivery_key, event_id, target_type, target_name,
-                            status, attempts, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
-                        """,
-                        (
-                            delivery_key,
-                            event_id,
-                            rule.target_type,
-                            rule.target_name,
-                            now_iso,
-                            now_iso,
-                        ),
+                for event in events:
+                    rules = (
+                        matched_rules_fn(event)
+                        if create_deliveries and matched_rules_fn is not None
+                        else []
                     )
-                    deliveries_created += 1
+                    _, created, dlv_count = self._insert_event_in_tx(event, rules, now_iso)
+                    if created:
+                        created_count += 1
+                    else:
+                        dedup_count += 1
+                    deliveries_created += dlv_count
 
-                row = self._conn.execute(
-                    "SELECT * FROM events WHERE id = ?",
-                    (event_id,),
+                self._conn.execute(
+                    """
+                    INSERT INTO sync_cursors (
+                        source, cursor, last_success_at, status, error_message, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source) DO UPDATE SET
+                        cursor = COALESCE(excluded.cursor, sync_cursors.cursor),
+                        last_success_at = COALESCE(excluded.last_success_at, sync_cursors.last_success_at),
+                        status = excluded.status,
+                        error_message = excluded.error_message,
+                        updated_at = excluded.updated_at
+                    """,
+                    (source, cursor, last_success_at, status, error_message, now_iso),
+                )
+                cursor_row = self._conn.execute(
+                    """
+                    SELECT source, cursor, last_success_at, status, error_message, updated_at
+                    FROM sync_cursors
+                    WHERE source = ?
+                    """,
+                    (source,),
                 ).fetchone()
                 self._conn.execute("COMMIT")
-                return _row_to_event(row), True, deliveries_created
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+        return {
+            "source": source,
+            "cursor": cursor_row["cursor"] if cursor_row is not None else cursor,
+            "created": created_count,
+            "deduplicated": dedup_count,
+            "deliveries_created": deliveries_created,
+            "status": status,
+            "error_message": error_message,
+        }
+
+    def list_due_deliveries(
+        self,
+        now_iso: str | None = None,
+        limit: int = 50,
+    ) -> list[DeliveryOut]:
+        cutoff = now_iso or _utc_now_iso()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM deliveries
+                WHERE status = 'pending'
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+        return [_row_to_delivery(r) for r in rows]
+
+    def mark_delivery_sent(self, delivery_id: int, attempts: int) -> DeliveryOut | None:
+        now_iso = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE deliveries
+                    SET status = 'sent',
+                        attempts = ?,
+                        next_retry_at = NULL,
+                        last_error = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (attempts, now_iso, delivery_id),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE id = ?",
+                    (delivery_id,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return _row_to_delivery(row) if row is not None else None
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def schedule_delivery_retry(
+        self,
+        delivery_id: int,
+        attempts: int,
+        next_retry_at: str,
+        last_error: str | None,
+    ) -> DeliveryOut | None:
+        now_iso = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE deliveries
+                    SET status = 'pending',
+                        attempts = ?,
+                        next_retry_at = ?,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (attempts, next_retry_at, last_error, now_iso, delivery_id),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE id = ?",
+                    (delivery_id,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return _row_to_delivery(row) if row is not None else None
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_delivery_failed(
+        self,
+        delivery_id: int,
+        attempts: int,
+        last_error: str | None,
+    ) -> DeliveryOut | None:
+        now_iso = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE deliveries
+                    SET status = 'failed',
+                        attempts = ?,
+                        next_retry_at = NULL,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (attempts, last_error, now_iso, delivery_id),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE id = ?",
+                    (delivery_id,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return _row_to_delivery(row) if row is not None else None
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def retry_delivery_manually(self, delivery_id: int) -> DeliveryOut:
+        now_iso = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE id = ?",
+                    (delivery_id,),
+                ).fetchone()
+                if row is None:
+                    raise DeliveryNotFoundError(f"Delivery {delivery_id} not found")
+                if row["status"] != "failed":
+                    raise DeliveryConflictError(
+                        f"Delivery {delivery_id} has status '{row['status']}', expected 'failed'"
+                    )
+                self._conn.execute(
+                    """
+                    UPDATE deliveries
+                    SET status = 'pending',
+                        next_retry_at = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, delivery_id),
+                )
+                updated = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE id = ?",
+                    (delivery_id,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return _row_to_delivery(updated)
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -505,3 +760,4 @@ class Database:
             "failed_deliveries": deliveries_by_status.get("failed", 0),
             "sources": [dict(r) for r in cursor_rows],
         }
+

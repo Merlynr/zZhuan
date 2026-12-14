@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
+from zzhuan.delivery import RetryPolicy, TelegramTarget, WebhookTarget
+
 
 class SourceCredential(BaseModel):
     """Application or source credential with explicit read/write permissions."""
@@ -44,6 +46,23 @@ class ForwardRule(BaseModel):
         )
 
 
+class UpstreamSyncConfig(BaseModel):
+    """Configuration for a polled upstream source adapter."""
+
+    enabled: bool = False
+    base_url: str = ""
+    token: str | None = None
+    token_env: str | None = None
+    interval_seconds: float = Field(default=60.0, gt=0.0)
+
+    def resolved_token(self) -> str | None:
+        if self.token:
+            return self.token
+        if self.token_env:
+            return os.environ.get(self.token_env)
+        return None
+
+
 class Settings(BaseModel):
     """Hub runtime configuration loaded from TOML and environment variables."""
 
@@ -51,6 +70,12 @@ class Settings(BaseModel):
     db_path: str = "./data/zzhuan.db"
     credentials: list[SourceCredential] = Field(default_factory=list)
     forward_rules: list[ForwardRule] = Field(default_factory=list)
+    telegram_bots: list[TelegramTarget] = Field(default_factory=list)
+    webhook_targets: list[WebhookTarget] = Field(default_factory=list)
+    retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
+    stock_web: UpstreamSyncConfig = Field(default_factory=UpstreamSyncConfig)
+    helloman: UpstreamSyncConfig = Field(default_factory=UpstreamSyncConfig)
+    enable_background_workers: bool = False
 
     @property
     def zone(self) -> ZoneInfo:
@@ -78,3 +103,4 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     # Validate timezone early on startup.
     _ = settings.zone
     return settings
+
