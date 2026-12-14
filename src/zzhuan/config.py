@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import os
+import tomllib
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, Field
+
+
+class SourceCredential(BaseModel):
+    """Application or source credential with explicit read/write permissions."""
+
+    name: str
+    token: str | None = None
+    token_env: str | None = None
+    allowed_write_sources: list[str] = Field(default_factory=list)
+    allowed_read_sources: list[str] = Field(default_factory=list)
+    scopes: list[str] = Field(default_factory=lambda: ["events:write", "events:read"])
+
+    def resolved_token(self) -> str | None:
+        if self.token:
+            return self.token
+        if self.token_env:
+            return os.environ.get(self.token_env)
+        return None
+
+
+class ForwardRule(BaseModel):
+    """Rule matching incoming events to downstream delivery targets."""
+
+    name: str
+    sources: list[str] = Field(default_factory=lambda: ["*"])
+    event_types: list[str] = Field(default_factory=lambda: ["*"])
+    levels: list[str] = Field(default_factory=lambda: ["*"])
+    target_type: str = "webhook"
+    target_name: str
+
+    def matches(self, source: str, event_type: str, level: str) -> bool:
+        return (
+            ("*" in self.sources or source in self.sources)
+            and ("*" in self.event_types or event_type in self.event_types)
+            and ("*" in self.levels or level in self.levels)
+        )
+
+
+class Settings(BaseModel):
+    """Hub runtime configuration loaded from TOML and environment variables."""
+
+    timezone: str = "Asia/Shanghai"
+    db_path: str = "./data/zzhuan.db"
+    credentials: list[SourceCredential] = Field(default_factory=list)
+    forward_rules: list[ForwardRule] = Field(default_factory=list)
+
+    @property
+    def zone(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+    def match_forward_rules(self, source: str, event_type: str, level: str) -> list[ForwardRule]:
+        return [r for r in self.forward_rules if r.matches(source, event_type, level)]
+
+
+def load_settings(config_path: str | Path | None = None) -> Settings:
+    path_str = str(config_path) if config_path is not None else os.environ.get("ZZHUAN_CONFIG_PATH")
+    data: dict = {}
+    if path_str:
+        path = Path(path_str)
+        if path.exists():
+            with path.open("rb") as f:
+                data = tomllib.load(f)
+
+    if env_db := os.environ.get("ZZHUAN_DB_PATH"):
+        data["db_path"] = env_db
+    if env_tz := os.environ.get("ZZHUAN_TIMEZONE"):
+        data["timezone"] = env_tz
+
+    settings = Settings.model_validate(data)
+    # Validate timezone early on startup.
+    _ = settings.zone
+    return settings

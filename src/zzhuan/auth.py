@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import hmac
+from dataclasses import dataclass
+
+from fastapi import Depends, HTTPException, Request, status
+
+from zzhuan.config import Settings, SourceCredential
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Authenticated caller identity and its authorized source boundaries."""
+
+    name: str
+    allowed_write_sources: frozenset[str]
+    allowed_read_sources: frozenset[str]
+    scopes: frozenset[str]
+
+    def can_write_source(self, source: str) -> bool:
+        return "*" in self.allowed_write_sources or source in self.allowed_write_sources
+
+    def can_read_source(self, source: str) -> bool:
+        return "*" in self.allowed_read_sources or source in self.allowed_read_sources
+
+    def has_scope(self, scope: str) -> bool:
+        return "*" in self.scopes or scope in self.scopes
+
+
+def _authenticate_token(token: str, credentials: list[SourceCredential]) -> Principal | None:
+    matched: SourceCredential | None = None
+    for cred in credentials:
+        expected = cred.resolved_token()
+        if expected and hmac.compare_digest(token, expected):
+            matched = cred
+    if matched is None:
+        return None
+    return Principal(
+        name=matched.name,
+        allowed_write_sources=frozenset(matched.allowed_write_sources),
+        allowed_read_sources=frozenset(matched.allowed_read_sources),
+        scopes=frozenset(matched.scopes),
+    )
+
+
+def get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+def get_current_principal(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> Principal:
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid Bearer token",
+        )
+    token = auth_header[7:].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Empty Bearer token",
+        )
+    principal = _authenticate_token(token, settings.credentials)
+    if principal is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+    return principal
+
+
+def require_scope(scope: str):
+    def _dep(principal: Principal = Depends(get_current_principal)) -> Principal:
+        if not principal.has_scope(scope):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Missing required scope: {scope}",
+            )
+        return principal
+
+    return _dep

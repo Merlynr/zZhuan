@@ -1,0 +1,16 @@
+timezone = "Asia/Shanghai"
+db_path = "./data/zzhuan.db"
+
+[[credentials]]
+name = "sim-app"
+token_env = "ZZHUAN_TOKEN_SIM_APP"
+allowed_write_sources = ["sim-app"]
+allowed_read_sources = ["*"]
+scopes = ["events:write", "events:read", "deliveries:read"]
+
+[[forward_rules]]
+name = "sim-webhook"
+sources = ["sim-app"]
+levels = ["warn", "error", "critical"]
+target_type = "webhook"
+target_name = "https://example.invalid/webhook"
