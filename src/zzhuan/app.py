@@ -9,8 +9,18 @@ from typing import Any
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Response, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
 from zzhuan.adapters import HellomanAdapter, StockWebAdapter
+from zzhuan.ai import (
+    AiGateway,
+    AiNotFoundError,
+    AiPermissionError,
+    AiRateLimitError,
+    AiUpstreamError,
+    AiUsageRecord,
+)
 from zzhuan.auth import Principal, get_current_principal, require_scope
 from zzhuan.config import Settings, load_settings
 from zzhuan.db import (
@@ -23,8 +33,23 @@ from zzhuan.db import (
 from zzhuan.delivery import DeliveryOutcome, SleepFn, TelegramSender, WebhookSender
 from zzhuan.mcp import create_mcp_router
 from zzhuan.nowledge import HellomanQuestClient, NowledgeMemClient
+from zzhuan.review import generate_review_report
 
 logger = logging.getLogger(__name__)
+
+
+class WeeklyReportRequest(BaseModel):
+    """Optional JSON body parameters for weekly review report generation."""
+
+    date_from: date | None = None
+    date_to: date | None = None
+    source: str | None = None
+    use_ai: bool | None = None
+    model_alias: str | None = None
+    memory_query: str | None = None
+    memory_space: str | None = None
+    memory_limit: int | None = Field(default=None, ge=1, le=50)
+    max_events: int | None = Field(default=None, ge=0, le=200)
 
 
 async def _run_stock_web_sync(
@@ -195,6 +220,7 @@ def create_app(
     sleep_fn: SleepFn | None = None,
     nowledge_client: NowledgeMemClient | None = None,
     quest_client: HellomanQuestClient | None = None,
+    ai_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     resolved_settings = settings or load_settings()
     resolved_sleep: SleepFn = sleep_fn or asyncio.sleep
@@ -247,6 +273,8 @@ def create_app(
         db.init_schema()
         app.state.settings = resolved_settings
         app.state.db = db
+        if getattr(app.state, "ai_gateway", None) is ai_gateway:
+            ai_gateway._record_usage = db.record_ai_usage
 
         tasks: list[asyncio.Task[None]] = []
         if resolved_settings.enable_background_workers:
@@ -320,13 +348,28 @@ def create_app(
     app.state.settings = resolved_settings
     app.state.http_client = http_client
     app.state.sleep_fn = resolved_sleep
+    def _record_ai_usage(record: AiUsageRecord) -> None:
+        current_db = getattr(app.state, "db", None)
+        if current_db is not None:
+            current_db.record_ai_usage(record)
+
+    ai_gateway = AiGateway(
+        resolved_settings.ai_models,
+        client=ai_client,
+        record_usage=_record_ai_usage,
+    )
+
     app.state.nowledge_client = resolved_nowledge_client
     app.state.quest_client = resolved_quest_client
+    app.state.ai_gateway = ai_gateway
 
     app.include_router(create_mcp_router())
 
     def get_db() -> Database:
         return app.state.db
+
+    def get_ai_gateway() -> AiGateway:
+        return app.state.ai_gateway
 
     @app.get("/health")
     def health(db: Database = Depends(get_db)) -> dict[str, Any]:
@@ -626,6 +669,200 @@ def create_app(
                 detail=f"Operation '{operation_id}' not found",
             )
         return op
+
+    @app.get("/v1/models")
+    def list_ai_models(
+        principal: Principal = Depends(require_scope("ai:use")),
+        gateway: AiGateway = Depends(get_ai_gateway),
+    ) -> dict[str, Any]:
+        return gateway.list_models(principal)
+
+    @app.post("/v1/chat/completions", response_model=None)
+    async def chat_completions(
+        payload: dict[str, Any] = Body(...),
+        principal: Principal = Depends(require_scope("ai:use")),
+        gateway: AiGateway = Depends(get_ai_gateway),
+    ) -> Any:
+        stream = bool(payload.get("stream", False))
+        try:
+            result = await gateway.chat_completions(principal, payload, stream=stream)
+        except AiNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        except AiPermissionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=str(exc),
+            ) from exc
+        except AiRateLimitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=str(exc),
+            ) from exc
+        except AiUpstreamError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        if stream:
+            return StreamingResponse(
+                result,
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache"},
+            )
+        return result
+
+    def _require_ai_usage_read(
+        principal: Principal = Depends(get_current_principal),
+    ) -> Principal:
+        if not (principal.has_scope("ai:use") or principal.has_scope("deliveries:read")):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing required scope: ai:use or deliveries:read",
+            )
+        return principal
+
+    @app.get("/v1/ai/usage")
+    def list_ai_usage(
+        app_name: str | None = None,
+        alias: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        principal: Principal = Depends(_require_ai_usage_read),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        is_wildcard = "*" in principal.scopes or "*" in principal.allowed_read_sources
+        if not is_wildcard:
+            if app_name is not None and app_name != principal.name:
+                return {
+                    "items": [],
+                    "total": 0,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": False,
+                    "aggregates": {
+                        "requests": 0,
+                        "ok_count": 0,
+                        "error_count": 0,
+                        "rate_limited_count": 0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "avg_latency_ms": 0.0,
+                        "by_alias": {},
+                        "by_app": {},
+                    },
+                }
+            effective_app_name: str | None = principal.name
+        else:
+            effective_app_name = app_name
+
+        return db.list_ai_usage(
+            app_name=effective_app_name,
+            alias=alias,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def _build_weekly_report(
+        *,
+        db: Database,
+        principal: Principal,
+        date_from: date | None,
+        date_to: date | None,
+        source: str | None,
+        use_ai: bool,
+        model_alias: str,
+        memory_query: str,
+        memory_space: str | None,
+        memory_limit: int,
+        max_events: int,
+    ) -> dict[str, Any]:
+        return await generate_review_report(
+            db,
+            principal,
+            resolved_settings.zone,
+            date_from=date_from,
+            date_to=date_to,
+            source=source,
+            nowledge_client=getattr(app.state, "nowledge_client", None),
+            memory_query=memory_query,
+            memory_space=memory_space,
+            memory_limit=memory_limit,
+            max_events=max_events,
+            use_ai=use_ai,
+            ai_gateway=getattr(app.state, "ai_gateway", None),
+            model_alias=model_alias,
+        )
+
+    @app.get("/v1/reports/weekly")
+    async def get_weekly_report(
+        date_from: date | None = None,
+        date_to: date | None = None,
+        source: str | None = None,
+        use_ai: bool = False,
+        model_alias: str = "brief-default",
+        memory_query: str = "原则 规则 目标",
+        memory_space: str | None = None,
+        memory_limit: int = Query(default=10, ge=1, le=50),
+        max_events: int = Query(default=50, ge=0, le=200),
+        principal: Principal = Depends(require_scope("events:read")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        return await _build_weekly_report(
+            db=db,
+            principal=principal,
+            date_from=date_from,
+            date_to=date_to,
+            source=source,
+            use_ai=use_ai,
+            model_alias=model_alias,
+            memory_query=memory_query,
+            memory_space=memory_space,
+            memory_limit=memory_limit,
+            max_events=max_events,
+        )
+
+    @app.post("/v1/reports/weekly")
+    async def post_weekly_report(
+        body: WeeklyReportRequest | None = Body(default=None),
+        date_from: date | None = Query(default=None),
+        date_to: date | None = Query(default=None),
+        source: str | None = Query(default=None),
+        use_ai: bool = Query(default=False),
+        model_alias: str = Query(default="brief-default"),
+        memory_query: str = Query(default="原则 规则 目标"),
+        memory_space: str | None = Query(default=None),
+        memory_limit: int = Query(default=10, ge=1, le=50),
+        max_events: int = Query(default=50, ge=0, le=200),
+        principal: Principal = Depends(require_scope("events:read")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        eff_date_from = body.date_from if body and body.date_from is not None else date_from
+        eff_date_to = body.date_to if body and body.date_to is not None else date_to
+        eff_source = body.source if body and body.source is not None else source
+        eff_use_ai = body.use_ai if body and body.use_ai is not None else use_ai
+        eff_model_alias = body.model_alias if body and body.model_alias is not None else model_alias
+        eff_memory_query = body.memory_query if body and body.memory_query is not None else memory_query
+        eff_memory_space = body.memory_space if body and body.memory_space is not None else memory_space
+        eff_memory_limit = body.memory_limit if body and body.memory_limit is not None else memory_limit
+        eff_max_events = body.max_events if body and body.max_events is not None else max_events
+        return await _build_weekly_report(
+            db=db,
+            principal=principal,
+            date_from=eff_date_from,
+            date_to=eff_date_to,
+            source=eff_source,
+            use_ai=eff_use_ai,
+            model_alias=eff_model_alias,
+            memory_query=eff_memory_query,
+            memory_space=eff_memory_space,
+            memory_limit=eff_memory_limit,
+            max_events=eff_max_events,
+        )
 
     return app
 

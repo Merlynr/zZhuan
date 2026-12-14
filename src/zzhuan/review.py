@@ -1,0 +1,829 @@
+from __future__ import annotations
+
+import copy
+import inspect
+import json
+import logging
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import date, datetime, timezone
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+from zzhuan.auth import Principal
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_ALLOWED_FIELDS: tuple[str, ...] = (
+    "id",
+    "source",
+    "source_event_id",
+    "event_type",
+    "occurred_at",
+    "summary",
+    "level",
+)
+
+
+class ReviewDatabaseProtocol(Protocol):
+    """Minimal database interface required by review generation."""
+
+    def query_events(
+        self,
+        *,
+        allowed_sources: frozenset[str],
+        zone: ZoneInfo,
+        source: str | None = None,
+        event_type: str | None = None,
+        level: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]: ...
+
+    def summarize_events(
+        self,
+        *,
+        allowed_sources: frozenset[str],
+        zone: ZoneInfo,
+        source: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+    ) -> dict[str, Any]: ...
+
+
+class NowledgeSearchProtocol(Protocol):
+    """Minimal Nowledge Mem search interface required by review generation."""
+
+    async def search_memories(
+        self,
+        query: str,
+        space: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]: ...
+
+
+class AiGatewayProtocol(Protocol):
+    """Minimal AI gateway interface decoupled from concrete ai.py imports."""
+
+    async def chat_completions(
+        self,
+        principal: Principal,
+        payload: dict[str, Any],
+        stream: bool = False,
+    ) -> dict[str, Any]: ...
+
+
+def _to_zone(zone: ZoneInfo | str) -> ZoneInfo:
+    return zone if isinstance(zone, ZoneInfo) else ZoneInfo(zone)
+
+
+def _utc_iso(dt: datetime | None = None) -> str:
+    current = dt if dt is not None else datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current.astimezone(timezone.utc).isoformat()
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _serialize_event(event: Any) -> dict[str, Any]:
+    if hasattr(event, "model_dump"):
+        return event.model_dump(mode="json")
+    if isinstance(event, Mapping):
+        return dict(event)
+    return dict(vars(event))
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _extract_detail_path(raw_detail: Mapping[str, Any], spec: str, target: dict[str, Any]) -> None:
+    if spec in raw_detail:
+        target[spec] = copy.deepcopy(raw_detail[spec])
+        return
+
+    parts = [part for part in spec.split(".") if part]
+    if not parts:
+        return
+
+    cursor: Any = raw_detail
+    for part in parts:
+        if not isinstance(cursor, Mapping) or part not in cursor:
+            return
+        cursor = cursor[part]
+
+    out_cursor = target
+    for part in parts[:-1]:
+        existing = out_cursor.get(part)
+        if not isinstance(existing, dict):
+            existing = {}
+            out_cursor[part] = existing
+        out_cursor = existing
+    out_cursor[parts[-1]] = copy.deepcopy(cursor)
+
+
+def _filter_detail(raw_detail: Any, detail_specs: Sequence[str], *, allow_all_detail: bool) -> dict[str, Any] | None:
+    if not isinstance(raw_detail, Mapping):
+        return None
+    if allow_all_detail:
+        return copy.deepcopy(dict(raw_detail))
+    if not detail_specs:
+        return None
+
+    filtered: dict[str, Any] = {}
+    for spec in detail_specs:
+        _extract_detail_path(raw_detail, spec, filtered)
+    return filtered if filtered else None
+
+
+def sanitize_events_for_model(
+    events: Iterable[Any],
+    allowed_sources: Iterable[str],
+    allowed_fields: Iterable[str],
+) -> list[dict[str, Any]]:
+    """Filter events by allowed_sources and strip fields/detail keys outside allowed_fields.
+
+    Supports top-level field names (e.g. ``source``, ``summary``, ``occurred_at``) and
+    explicit ``detail.<key>`` allowlisting. Unlisted sensitive detail keys (such as
+    ``detail.amount``, ``detail.diary_text``, ``detail.stock_code``) are dropped.
+    """
+    source_set = {str(s) for s in allowed_sources if str(s)}
+    if not source_set:
+        return []
+    allow_all_sources = "*" in source_set
+
+    top_level_fields: list[str] = []
+    detail_specs: list[str] = []
+    allow_all_detail = False
+
+    seen_top: set[str] = set()
+    seen_detail: set[str] = set()
+    for raw_field in allowed_fields:
+        field = str(raw_field).strip()
+        if not field:
+            continue
+        if field == "detail" or field == "detail.*":
+            allow_all_detail = True
+            continue
+        if field.startswith("detail."):
+            spec = field[len("detail."):]
+            if spec and spec not in seen_detail:
+                seen_detail.add(spec)
+                detail_specs.append(spec)
+            continue
+        if field not in seen_top:
+            seen_top.add(field)
+            top_level_fields.append(field)
+
+    sanitized: list[dict[str, Any]] = []
+    for raw_event in events:
+        event_dict = _serialize_event(raw_event)
+        source = str(event_dict.get("source") or "")
+        if not allow_all_sources and source not in source_set:
+            continue
+
+        out: dict[str, Any] = {}
+        for field in top_level_fields:
+            if field in event_dict:
+                out[field] = copy.deepcopy(event_dict[field])
+
+        if allow_all_detail or detail_specs:
+            filtered_detail = _filter_detail(
+                event_dict.get("detail"),
+                detail_specs,
+                allow_all_detail=allow_all_detail,
+            )
+            if filtered_detail is not None:
+                out["detail"] = filtered_detail
+            elif allow_all_detail and isinstance(event_dict.get("detail"), Mapping):
+                out["detail"] = {}
+
+        sanitized.append(out)
+
+    return sanitized
+
+
+def _split_highlights(events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    stock_alerts: list[dict[str, Any]] = []
+    helloman_tasks: list[dict[str, Any]] = []
+    helloman_context: list[dict[str, Any]] = []
+    other_events: list[dict[str, Any]] = []
+    task_state_counts: dict[str, int] = {}
+
+    for ev in events:
+        source = str(ev.get("source") or "")
+        event_type = str(ev.get("event_type") or "")
+        detail = ev.get("detail") if isinstance(ev.get("detail"), Mapping) else {}
+
+        if source == "stock-web" or event_type.startswith("stock."):
+            stock_alerts.append(ev)
+        elif source == "helloman" or event_type.startswith("helloman."):
+            if event_type == "helloman.task_status":
+                helloman_tasks.append(ev)
+                state = str(detail.get("state") or "unknown")
+                task_state_counts[state] = task_state_counts.get(state, 0) + 1
+            else:
+                helloman_context.append(ev)
+        else:
+            other_events.append(ev)
+
+    return {
+        "stock_alerts": stock_alerts,
+        "helloman_tasks": helloman_tasks,
+        "helloman_task_counts": task_state_counts,
+        "helloman_context": helloman_context,
+        "other_events": other_events,
+    }
+
+
+def _build_sync_status(
+    summary: Mapping[str, Any],
+    events: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    gap_ids_by_source: dict[str, list[Any]] = {}
+    for ev in events:
+        detail = ev.get("detail")
+        if isinstance(detail, Mapping) and detail.get("gap"):
+            src = str(ev.get("source") or "")
+            gap_ids_by_source.setdefault(src, []).append(ev.get("id") or ev.get("source_event_id"))
+
+    cursor_items: list[dict[str, Any]] = []
+    for raw_cursor in summary.get("sync_cursors", []) or []:
+        src = str(raw_cursor.get("source") or "")
+        status = str(raw_cursor.get("status") or "unknown")
+        err = raw_cursor.get("error_message")
+        gap_ids = gap_ids_by_source.get(src, [])
+        has_gap = status != "ok" or bool(err) or bool(gap_ids)
+        cursor_items.append(
+            {
+                "source": src,
+                "cursor": raw_cursor.get("cursor"),
+                "last_success_at": raw_cursor.get("last_success_at"),
+                "status": status,
+                "error_message": err,
+                "has_gap": has_gap,
+                "gap_event_ids": gap_ids,
+            }
+        )
+
+    gap_sources = sorted(
+        {item["source"] for item in cursor_items if item["has_gap"]}
+        | {src for src, ids in gap_ids_by_source.items() if ids}
+    )
+    healthy = all(not item["has_gap"] and item["status"] == "ok" for item in cursor_items) and not gap_sources
+    return {
+        "healthy": healthy,
+        "has_gaps": bool(gap_sources),
+        "gap_sources": gap_sources,
+        "cursors": cursor_items,
+    }
+
+
+def _compute_data_as_of(
+    events: Sequence[dict[str, Any]],
+    cursors: Sequence[dict[str, Any]],
+    fallback_iso: str,
+) -> str:
+    candidates: list[tuple[datetime, str]] = []
+    for ev in events:
+        raw_ts = ev.get("occurred_at") or ev.get("created_at")
+        parsed = _parse_iso_dt(raw_ts)
+        if parsed is not None:
+            candidates.append((parsed, parsed.astimezone(timezone.utc).isoformat()))
+    for cursor in cursors:
+        raw_ts = cursor.get("last_success_at")
+        parsed = _parse_iso_dt(raw_ts)
+        if parsed is not None:
+            candidates.append((parsed, parsed.astimezone(timezone.utc).isoformat()))
+    if not candidates:
+        return fallback_iso
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[-1][1]
+
+
+def _format_event_citation(ev: Mapping[str, Any]) -> str:
+    ev_id = ev.get("id")
+    src_ev_id = ev.get("source_event_id")
+    if ev_id is not None and src_ev_id:
+        return f"[event:{ev_id} ({src_ev_id})]"
+    if ev_id is not None:
+        return f"[event:{ev_id}]"
+    if src_ev_id:
+        return f"[event:{src_ev_id}]"
+    return "[event:unknown]"
+
+
+def _render_deterministic_draft(
+    *,
+    date_from: date | None,
+    date_to: date | None,
+    timezone_name: str,
+    data_as_of: str,
+    sources: Sequence[str],
+    summary: Mapping[str, Any],
+    highlights: Mapping[str, Any],
+    sync_status: Mapping[str, Any],
+    memories: Sequence[Mapping[str, Any]],
+    memories_status: str,
+    memory_error: str | None,
+) -> str:
+    period_label = f"{date_from.isoformat() if date_from else '*'} .. {date_to.isoformat() if date_to else '*'}"
+    lines: list[str] = [
+        f"# 周期复盘草案 ({period_label})",
+        "",
+        f"- 时区: `{timezone_name}`",
+        f"- 数据截至 (data_as_of): `{data_as_of}`",
+        f"- 覆盖来源: {', '.join(sources) if sources else '无'}",
+        f"- 事件总数: {summary.get('total', 0)}",
+        "",
+        "## 事件统计",
+    ]
+
+    by_source = summary.get("by_source") or {}
+    if by_source:
+        lines.append("- 按来源: " + ", ".join(f"`{k}`={v}" for k, v in sorted(by_source.items())))
+    else:
+        lines.append("- 按来源: 暂无事件")
+
+    by_level = summary.get("by_level") or {}
+    if by_level:
+        lines.append("- 按级别: " + ", ".join(f"`{k}`={v}" for k, v in sorted(by_level.items())))
+
+    lines.extend(["", "## stock-web 告警摘要"])
+    stock_alerts = highlights.get("stock_alerts") or []
+    if stock_alerts:
+        for ev in stock_alerts[:15]:
+            lines.append(
+                f"- [{ev.get('level', 'info')}] {ev.get('occurred_at', '')} {ev.get('summary', '')} {_format_event_citation(ev)}"
+            )
+    else:
+        lines.append("- 本周期暂无 stock-web 告警。")
+
+    lines.extend(["", "## 人生 Online (helloman) 任务与上下文"])
+    task_counts = highlights.get("helloman_task_counts") or {}
+    if task_counts:
+        lines.append(
+            "- 任务状态计数: " + ", ".join(f"`{k}`={v}" for k, v in sorted(task_counts.items()))
+        )
+    helloman_items = [*(highlights.get("helloman_tasks") or []), *(highlights.get("helloman_context") or [])]
+    if helloman_items:
+        for ev in helloman_items[:15]:
+            lines.append(
+                f"- ({ev.get('event_type', '')}) {ev.get('occurred_at', '')} {ev.get('summary', '')} {_format_event_citation(ev)}"
+            )
+    else:
+        lines.append("- 本周期暂无 helloman 任务或上下文事件。")
+
+    other_events = highlights.get("other_events") or []
+    if other_events:
+        lines.extend(["", "## 其他来源动态"])
+        for ev in other_events[:15]:
+            lines.append(
+                f"- [{ev.get('source', '')}/{ev.get('event_type', '')}] {ev.get('occurred_at', '')} {ev.get('summary', '')} {_format_event_citation(ev)}"
+            )
+
+    lines.extend(["", "## 长期原则与记忆 (Nowledge Mem)"])
+    if memories_status == "ok" and memories:
+        for mem in memories:
+            mid = mem.get("memory_id") or "unknown"
+            title = mem.get("title")
+            content = str(mem.get("content") or "").strip()
+            label = f"{title}: {content}" if title else content
+            lines.append(f"- {label} [memory:{mid}]")
+    elif memories_status == "error":
+        lines.append(f"- 记忆检索不可用（已降级跳过）: `{memory_error}`")
+    elif memories_status == "not_configured":
+        lines.append("- 未配置 Nowledge Mem。")
+    else:
+        lines.append("- 未检索到匹配规则或记忆。")
+
+    lines.extend(["", "## 同步状态与缺口"])
+    cursors = sync_status.get("cursors") or []
+    if cursors:
+        for c in cursors:
+            gap_note = " [存在缺口/异常]" if c.get("has_gap") else ""
+            err_note = f" error=`{c['error_message']}`" if c.get("error_message") else ""
+            lines.append(
+                f"- `{c.get('source')}`: status=`{c.get('status')}`, last_success_at=`{c.get('last_success_at')}`{gap_note}{err_note}"
+            )
+    else:
+        lines.append("- 暂无同步游标记录。")
+
+    return "\n".join(lines)
+
+
+async def build_structured_review(
+    db: ReviewDatabaseProtocol,
+    principal: Principal,
+    zone: ZoneInfo | str,
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    source: str | None = None,
+    nowledge_client: NowledgeSearchProtocol | None = None,
+    memory_query: str = "原则 规则 目标",
+    memory_space: str | None = None,
+    memory_limit: int = 10,
+    max_events: int = 50,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Assemble deterministic structured review statistics, highlights, sync status, citations, and Markdown draft."""
+    if max_events < 0:
+        raise ValueError("max_events must be non-negative")
+
+    tz = _to_zone(zone)
+    generated_at = _utc_iso(now)
+
+    summary = db.summarize_events(
+        allowed_sources=principal.allowed_read_sources,
+        zone=tz,
+        source=source,
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+    if max_events == 0:
+        serialized_events: list[dict[str, Any]] = []
+    else:
+        events_page = db.query_events(
+            allowed_sources=principal.allowed_read_sources,
+            zone=tz,
+            source=source,
+            date_from=date_from,
+            date_to=date_to,
+            limit=max_events,
+            offset=0,
+        )
+        serialized_events = [_serialize_event(ev) for ev in events_page.get("items", [])]
+
+    highlights = _split_highlights(serialized_events)
+    sync_status = _build_sync_status(summary, serialized_events)
+
+    memories: list[dict[str, Any]] = []
+    memories_status = "not_configured"
+    memory_error: str | None = None
+    if nowledge_client is not None:
+        try:
+            raw_memories = await _maybe_await(
+                nowledge_client.search_memories(
+                    query=memory_query,
+                    space=memory_space,
+                    limit=memory_limit,
+                )
+            )
+            memories = [dict(m) for m in (raw_memories or [])]
+            memories_status = "ok"
+        except Exception as exc:
+            logger.warning("Nowledge Mem search failed during review build: %s", exc)
+            memories = []
+            memories_status = "error"
+            memory_error = f"{type(exc).__name__}: {exc}"
+
+    sources = sorted((summary.get("by_source") or {}).keys())
+    data_as_of = _compute_data_as_of(
+        serialized_events,
+        sync_status.get("cursors", []),
+        generated_at,
+    )
+
+    citations = {
+        "data_as_of": data_as_of,
+        "sources": sources,
+        "events": [
+            {
+                "id": ev.get("id"),
+                "source": ev.get("source"),
+                "source_event_id": ev.get("source_event_id"),
+                "event_type": ev.get("event_type"),
+                "occurred_at": ev.get("occurred_at"),
+            }
+            for ev in serialized_events
+        ],
+        "event_ids": [ev.get("id") for ev in serialized_events if ev.get("id") is not None],
+        "memories": [
+            {
+                "memory_id": mem.get("memory_id"),
+                "title": mem.get("title"),
+                "space": mem.get("space"),
+                "updated_at": mem.get("updated_at"),
+            }
+            for mem in memories
+        ],
+        "memory_ids": [mem.get("memory_id") for mem in memories if mem.get("memory_id") is not None],
+    }
+
+    draft = _render_deterministic_draft(
+        date_from=date_from,
+        date_to=date_to,
+        timezone_name=tz.key,
+        data_as_of=data_as_of,
+        sources=sources,
+        summary=summary,
+        highlights=highlights,
+        sync_status=sync_status,
+        memories=memories,
+        memories_status=memories_status,
+        memory_error=memory_error,
+    )
+
+    return {
+        "timezone": tz.key,
+        "date_from": date_from.isoformat() if date_from else None,
+        "date_to": date_to.isoformat() if date_to else None,
+        "generated_at": generated_at,
+        "data_as_of": data_as_of,
+        "sources": sources,
+        "summary": summary,
+        "highlights": highlights,
+        "events": serialized_events,
+        "sync_status": sync_status,
+        "memories": memories,
+        "memories_status": memories_status,
+        "memory_error": memory_error,
+        "citations": citations,
+        "draft": draft,
+    }
+
+
+def _read_attr_or_key(obj: Any, key: str) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _resolve_alias_policy(
+    ai_gateway: Any,
+    principal: Principal,
+    model_alias: str,
+    override_sources: Sequence[str] | None,
+    override_fields: Sequence[str] | None,
+) -> tuple[list[str], list[str]]:
+    alias_cfg: Any = None
+    get_auth_alias = getattr(ai_gateway, "get_authorized_alias", None)
+    if callable(get_auth_alias):
+        alias_cfg = get_auth_alias(principal, model_alias)
+
+    if alias_cfg is None:
+        for method_name in ("get_alias_config", "get_alias"):
+            getter = getattr(ai_gateway, method_name, None)
+            if callable(getter):
+                alias_cfg = getter(model_alias)
+                break
+
+    if alias_cfg is None:
+        aliases_map = getattr(ai_gateway, "aliases", None) or getattr(ai_gateway, "_aliases", None)
+        if isinstance(aliases_map, Mapping):
+            alias_cfg = aliases_map.get(model_alias)
+
+    if alias_cfg is None:
+        list_models = getattr(ai_gateway, "list_models", None)
+        if callable(list_models):
+            models_resp = list_models(principal)
+            if isinstance(models_resp, Mapping):
+                for item in models_resp.get("data", []) or []:
+                    if isinstance(item, Mapping) and item.get("id") == model_alias:
+                        alias_cfg = item
+                        break
+
+    raw_sources = override_sources
+    if raw_sources is None and alias_cfg is not None:
+        raw_sources = _read_attr_or_key(alias_cfg, "allowed_sources")
+    if raw_sources is None:
+        raw_sources = sorted(principal.allowed_read_sources)
+
+    raw_fields = override_fields
+    if raw_fields is None and alias_cfg is not None:
+        raw_fields = _read_attr_or_key(alias_cfg, "allowed_fields")
+    if raw_fields is None:
+        raw_fields = list(DEFAULT_ALLOWED_FIELDS)
+
+    alias_sources = [str(s) for s in raw_sources if str(s)]
+    if "*" in principal.allowed_read_sources:
+        effective_sources = alias_sources
+    elif "*" in alias_sources:
+        effective_sources = sorted(principal.allowed_read_sources)
+    else:
+        effective_sources = [s for s in alias_sources if s in principal.allowed_read_sources]
+
+    effective_fields = [str(f) for f in raw_fields if str(f)]
+    return effective_sources, effective_fields
+
+
+def _build_outbound_context(
+    structured: Mapping[str, Any],
+    sanitized_events: Sequence[dict[str, Any]],
+    effective_sources: Sequence[str],
+) -> dict[str, Any]:
+    allow_all = "*" in effective_sources
+    allowed_set = set(effective_sources)
+
+    raw_by_source = (structured.get("summary") or {}).get("by_source") or {}
+    filtered_by_source = {
+        src: cnt
+        for src, cnt in raw_by_source.items()
+        if allow_all or src in allowed_set
+    }
+
+    raw_cursors = (structured.get("sync_status") or {}).get("cursors") or []
+    filtered_cursors = [
+        c for c in raw_cursors if allow_all or c.get("source") in allowed_set
+    ]
+
+    return {
+        "timezone": structured.get("timezone"),
+        "date_from": structured.get("date_from"),
+        "date_to": structured.get("date_to"),
+        "data_as_of": structured.get("data_as_of"),
+        "sources": sorted(filtered_by_source.keys()),
+        "event_counts_by_source": filtered_by_source,
+        "sync_cursors": filtered_cursors,
+        "events": list(sanitized_events),
+        "memories": [
+            {
+                "memory_id": mem.get("memory_id"),
+                "title": mem.get("title"),
+                "content": mem.get("content"),
+                "labels": mem.get("labels", []),
+                "updated_at": mem.get("updated_at"),
+            }
+            for mem in structured.get("memories", [])
+        ],
+    }
+
+
+def _extract_ai_text(response: Any) -> str:
+    if isinstance(response, str) and response.strip():
+        return response.strip()
+    if not isinstance(response, Mapping):
+        raise ValueError("AI gateway returned non-mapping response")
+
+    choices = response.get("choices")
+    if isinstance(choices, Sequence) and choices:
+        first = choices[0]
+        if isinstance(first, Mapping):
+            message = first.get("message")
+            if isinstance(message, Mapping):
+                content = message.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+            text = first.get("text")
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+
+    direct_content = response.get("content")
+    if isinstance(direct_content, str) and direct_content.strip():
+        return direct_content.strip()
+
+    raise ValueError("AI gateway response contained no completion text")
+
+
+async def generate_review_report(
+    db: ReviewDatabaseProtocol,
+    principal: Principal,
+    zone: ZoneInfo | str,
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    source: str | None = None,
+    nowledge_client: NowledgeSearchProtocol | None = None,
+    memory_query: str = "原则 规则 目标",
+    memory_space: str | None = None,
+    memory_limit: int = 10,
+    max_events: int = 50,
+    use_ai: bool = False,
+    ai_gateway: AiGatewayProtocol | None = None,
+    model_alias: str = "brief-default",
+    allowed_sources: Sequence[str] | None = None,
+    allowed_fields: Sequence[str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a structured review report, optionally enriched via AI with safe degradation."""
+    structured = await build_structured_review(
+        db,
+        principal,
+        zone,
+        date_from=date_from,
+        date_to=date_to,
+        source=source,
+        nowledge_client=nowledge_client,
+        memory_query=memory_query,
+        memory_space=memory_space,
+        memory_limit=memory_limit,
+        max_events=max_events,
+        now=now,
+    )
+
+    if not use_ai:
+        return {
+            **structured,
+            "ai_used": False,
+            "degraded": False,
+            "degrade_reason": None,
+            "model_alias": None,
+            "outbound_policy": None,
+        }
+
+    if ai_gateway is None:
+        return {
+            **structured,
+            "fallback_draft": structured["draft"],
+            "ai_used": False,
+            "degraded": True,
+            "degrade_reason": "AI gateway is not configured",
+            "model_alias": model_alias,
+            "outbound_policy": None,
+        }
+
+    outbound_policy: dict[str, Any] | None = None
+    try:
+        effective_sources, effective_fields = _resolve_alias_policy(
+            ai_gateway,
+            principal,
+            model_alias,
+            allowed_sources,
+            allowed_fields,
+        )
+        raw_events = structured["events"]
+        sanitized_events = sanitize_events_for_model(
+            raw_events,
+            effective_sources,
+            effective_fields,
+        )
+        outbound_policy = {
+            "model_alias": model_alias,
+            "allowed_sources": effective_sources,
+            "allowed_fields": effective_fields,
+            "total_events_considered": len(raw_events),
+            "sent_event_count": len(sanitized_events),
+            "filtered_out_event_count": len(raw_events) - len(sanitized_events),
+        }
+
+        outbound_context = _build_outbound_context(
+            structured,
+            sanitized_events,
+            effective_sources,
+        )
+        payload = {
+            "model": model_alias,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a personal review assistant. Generate a concise Markdown review draft "
+                        "strictly grounded in the provided JSON context. Cite exact event identifiers "
+                        "(id/source_event_id) and memory_id values, highlight stock-web alerts, helloman "
+                        "task status, long-term rules, and any sync gaps."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(outbound_context, ensure_ascii=False),
+                },
+            ],
+        }
+        response = await _maybe_await(
+            ai_gateway.chat_completions(principal, payload, stream=False)
+        )
+        ai_draft = _extract_ai_text(response)
+        return {
+            **structured,
+            "draft": ai_draft,
+            "fallback_draft": structured["draft"],
+            "ai_used": True,
+            "degraded": False,
+            "degrade_reason": None,
+            "model_alias": model_alias,
+            "outbound_policy": outbound_policy,
+            "ai_model": response.get("model") if isinstance(response, dict) else None,
+            "ai_usage": response.get("usage") if isinstance(response, dict) else None,
+        }
+    except Exception as exc:
+        logger.warning(
+            "AI review generation failed for alias %s; degrading to structured draft: %s",
+            model_alias,
+            exc,
+        )
+        return {
+            **structured,
+            "fallback_draft": structured["draft"],
+            "ai_used": False,
+            "degraded": True,
+            "degrade_reason": f"{type(exc).__name__}: {exc}",
+            "model_alias": model_alias,
+            "outbound_policy": outbound_policy,
+        }

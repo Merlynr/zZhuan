@@ -34,6 +34,31 @@ token_env = "EXTERNAL_MCP_TOKEN"
 allowed_tools = ["search"]
 write_tools = []
 
+[[ai_models]]
+alias = "brief-default"
+base_url = "https://llm.example.invalid/v1"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+timeout_seconds = 30.0
+max_output_tokens = 1200
+allowed_apps = ["sim-app"]
+allowed_sources = ["stock-web", "helloman"]
+allowed_fields = ["id", "source", "source_event_id", "event_type", "occurred_at", "summary", "level"]
+max_concurrency = 4
+max_requests_per_app = 100
+
+[[ai_models]]
+alias = "local-private"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:14b"
+api_key_env = "LOCAL_LLM_API_KEY"
+timeout_seconds = 60.0
+max_output_tokens = 2048
+allowed_apps = ["*"]
+allowed_sources = ["*"]
+allowed_fields = ["id", "source", "source_event_id", "event_type", "occurred_at", "summary", "level", "detail"]
+max_concurrency = 2
+
 [[telegram_bots]]
 alias = "ops-bot"
 token_env = "TELEGRAM_BOT_TOKEN_OPS"
@@ -49,7 +74,7 @@ name = "sim-app"
 token_env = "ZZHUAN_TOKEN_SIM_APP"
 allowed_write_sources = ["sim-app", "stock-web", "helloman"]
 allowed_read_sources = ["*"]
-scopes = ["events:write", "events:read", "deliveries:read", "deliveries:write", "mcp:write"]
+scopes = ["events:write", "events:read", "deliveries:read", "deliveries:write", "mcp:write", "ai:use"]
 
 [[forward_rules]]
 name = "sim-webhook"
@@ -57,4 +82,3 @@ sources = ["sim-app"]
 levels = ["warn", "error", "critical"]
 target_type = "webhook"
 target_name = "https://example.invalid/webhook"
-

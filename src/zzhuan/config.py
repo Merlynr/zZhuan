@@ -3,11 +3,15 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
 from zzhuan.delivery import RetryPolicy, TelegramTarget, WebhookTarget
+
+if TYPE_CHECKING:
+    from zzhuan.ai import ModelAliasConfig
 
 
 class SourceCredential(BaseModel):
@@ -110,7 +114,29 @@ class Settings(BaseModel):
     helloman: UpstreamSyncConfig = Field(default_factory=UpstreamSyncConfig)
     nowledge_mem: NowledgeMemConfig = Field(default_factory=NowledgeMemConfig)
     external_mcp_servers: list[ExternalMcpServer] = Field(default_factory=list)
+    ai_models: list[ModelAliasConfig] = Field(default_factory=list)
     enable_background_workers: bool = False
+
+    @classmethod
+    def _ensure_model_built(cls) -> None:
+        if not cls.__pydantic_complete__:
+            from zzhuan.ai import ModelAliasConfig
+
+            cls.model_rebuild(_types_namespace={"ModelAliasConfig": ModelAliasConfig})
+
+    def __init__(self, /, **data: Any) -> None:
+        type(self)._ensure_model_built()
+        super().__init__(**data)
+
+    @classmethod
+    def model_validate(cls, obj: Any, **kwargs: Any) -> Settings:
+        cls._ensure_model_built()
+        return super().model_validate(obj, **kwargs)
+
+    @classmethod
+    def model_validate_json(cls, json_data: str | bytes | bytearray, **kwargs: Any) -> Settings:
+        cls._ensure_model_built()
+        return super().model_validate_json(json_data, **kwargs)
 
     @property
     def zone(self) -> ZoneInfo:
@@ -118,6 +144,16 @@ class Settings(BaseModel):
 
     def match_forward_rules(self, source: str, event_type: str, level: str) -> list[ForwardRule]:
         return [r for r in self.forward_rules if r.matches(source, event_type, level)]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ModelAliasConfig":
+        from zzhuan.ai import ModelAliasConfig
+
+        Settings.model_rebuild(_types_namespace={"ModelAliasConfig": ModelAliasConfig})
+        globals()["ModelAliasConfig"] = ModelAliasConfig
+        return ModelAliasConfig
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def load_settings(config_path: str | Path | None = None) -> Settings:
@@ -138,4 +174,3 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     # Validate timezone early on startup.
     _ = settings.zone
     return settings
-

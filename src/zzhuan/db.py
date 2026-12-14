@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -232,6 +232,24 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_idempotent_operations_status
                     ON idempotent_operations(status, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS ai_usage_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    app_name TEXT NOT NULL,
+                    alias TEXT NOT NULL,
+                    actual_model TEXT NOT NULL,
+                    stream INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    latency_ms REAL NOT NULL,
+                    prompt_tokens INTEGER,
+                    completion_tokens INTEGER,
+                    total_tokens INTEGER,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_app_alias_id
+                    ON ai_usage_logs(app_name, alias, id DESC);
                 """
             )
 
@@ -980,4 +998,206 @@ class Database:
             "limit": limit,
             "offset": offset,
             "has_more": offset + len(items) < total,
+        }
+
+    @staticmethod
+    def _row_to_ai_usage(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "app_name": row["app_name"],
+            "alias": row["alias"],
+            "actual_model": row["actual_model"],
+            "stream": bool(row["stream"]),
+            "status": row["status"],
+            "latency_ms": float(row["latency_ms"]),
+            "prompt_tokens": row["prompt_tokens"],
+            "completion_tokens": row["completion_tokens"],
+            "total_tokens": row["total_tokens"],
+            "error_message": row["error_message"],
+            "created_at": row["created_at"],
+        }
+
+    def record_ai_usage(self, record: Any) -> dict[str, Any]:
+        """Persist a single AI gateway usage/error log entry."""
+        if hasattr(record, "model_dump"):
+            data: Mapping[str, Any] = record.model_dump()
+        elif isinstance(record, Mapping):
+            data = record
+        else:
+            data = {
+                "app_name": getattr(record, "app_name"),
+                "alias": getattr(record, "alias"),
+                "actual_model": getattr(record, "actual_model"),
+                "stream": getattr(record, "stream", False),
+                "status": getattr(record, "status"),
+                "latency_ms": getattr(record, "latency_ms"),
+                "prompt_tokens": getattr(record, "prompt_tokens", None),
+                "completion_tokens": getattr(record, "completion_tokens", None),
+                "total_tokens": getattr(record, "total_tokens", None),
+                "error_message": getattr(record, "error_message", None),
+                "created_at": getattr(record, "created_at", None),
+            }
+
+        now_iso = str(data.get("created_at") or _utc_now_iso())
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO ai_usage_logs (
+                        app_name, alias, actual_model, stream, status, latency_ms,
+                        prompt_tokens, completion_tokens, total_tokens, error_message, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(data["app_name"]),
+                        str(data["alias"]),
+                        str(data["actual_model"]),
+                        1 if bool(data.get("stream", False)) else 0,
+                        str(data["status"]),
+                        float(data["latency_ms"]),
+                        data.get("prompt_tokens"),
+                        data.get("completion_tokens"),
+                        data.get("total_tokens"),
+                        data.get("error_message"),
+                        now_iso,
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM ai_usage_logs WHERE id = ?",
+                    (cur.lastrowid,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return self._row_to_ai_usage(row)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_ai_usage(
+        self,
+        app_name: str | None = None,
+        alias: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return paginated AI usage logs and aggregated totals."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if app_name is not None:
+            clauses.append("app_name = ?")
+            params.append(app_name)
+        if alias is not None:
+            clauses.append("alias = ?")
+            params.append(alias)
+        where_sql = " AND ".join(clauses) if clauses else "1 = 1"
+
+        with self._lock:
+            agg_row = self._conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
+                    COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS error_count,
+                    COALESCE(SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END), 0) AS rate_limited_count,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+                FROM ai_usage_logs
+                WHERE {where_sql}
+                """,
+                params,
+            ).fetchone()
+
+            by_alias_rows = self._conn.execute(
+                f"""
+                SELECT
+                    alias,
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
+                    COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS error_count,
+                    COALESCE(SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END), 0) AS rate_limited_count,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens
+                FROM ai_usage_logs
+                WHERE {where_sql}
+                GROUP BY alias
+                ORDER BY alias ASC
+                """,
+                params,
+            ).fetchall()
+
+            by_app_rows = self._conn.execute(
+                f"""
+                SELECT
+                    app_name,
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
+                    COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS error_count,
+                    COALESCE(SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END), 0) AS rate_limited_count,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens
+                FROM ai_usage_logs
+                WHERE {where_sql}
+                GROUP BY app_name
+                ORDER BY app_name ASC
+                """,
+                params,
+            ).fetchall()
+
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM ai_usage_logs
+                WHERE {where_sql}
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+        total = int(agg_row["requests"])
+        items = [self._row_to_ai_usage(r) for r in rows]
+        aggregates = {
+            "requests": total,
+            "ok_count": int(agg_row["ok_count"]),
+            "error_count": int(agg_row["error_count"]),
+            "rate_limited_count": int(agg_row["rate_limited_count"]),
+            "prompt_tokens": int(agg_row["prompt_tokens"]),
+            "completion_tokens": int(agg_row["completion_tokens"]),
+            "total_tokens": int(agg_row["total_tokens"]),
+            "avg_latency_ms": round(float(agg_row["avg_latency_ms"]), 2),
+            "by_alias": {
+                r["alias"]: {
+                    "requests": int(r["requests"]),
+                    "ok_count": int(r["ok_count"]),
+                    "error_count": int(r["error_count"]),
+                    "rate_limited_count": int(r["rate_limited_count"]),
+                    "prompt_tokens": int(r["prompt_tokens"]),
+                    "completion_tokens": int(r["completion_tokens"]),
+                    "total_tokens": int(r["total_tokens"]),
+                }
+                for r in by_alias_rows
+            },
+            "by_app": {
+                r["app_name"]: {
+                    "requests": int(r["requests"]),
+                    "ok_count": int(r["ok_count"]),
+                    "error_count": int(r["error_count"]),
+                    "rate_limited_count": int(r["rate_limited_count"]),
+                    "prompt_tokens": int(r["prompt_tokens"]),
+                    "completion_tokens": int(r["completion_tokens"]),
+                    "total_tokens": int(r["total_tokens"]),
+                }
+                for r in by_app_rows
+            },
+        }
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+            "aggregates": aggregates,
         }
