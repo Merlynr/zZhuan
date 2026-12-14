@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -216,6 +216,22 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_deliveries_status
                     ON deliveries(status, id ASC);
+
+                CREATE TABLE IF NOT EXISTS idempotent_operations (
+                    operation_id TEXT PRIMARY KEY,
+                    action_type TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result_json TEXT,
+                    external_id TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_idempotent_operations_status
+                    ON idempotent_operations(status, updated_at DESC);
                 """
             )
 
@@ -761,3 +777,207 @@ class Database:
             "sources": [dict(r) for r in cursor_rows],
         }
 
+    @staticmethod
+    def _row_to_operation(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "operation_id": row["operation_id"],
+            "action_type": row["action_type"],
+            "actor": row["actor"],
+            "payload_hash": row["payload_hash"],
+            "status": row["status"],
+            "result": json.loads(row["result_json"]) if row["result_json"] else None,
+            "external_id": row["external_id"],
+            "error_message": row["error_message"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _get_idempotent_op_row(self, operation_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM idempotent_operations WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()
+
+    def _save_idempotent_op_if_absent(
+        self,
+        *,
+        operation_id: str,
+        action_type: str,
+        actor: str,
+        payload_hash: str,
+        status: str,
+        result_json: str | None,
+        external_id: str | None,
+        error_message: str | None,
+        now_iso: str,
+    ) -> sqlite3.Row | None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM idempotent_operations WHERE operation_id = ?",
+                    (operation_id,),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT")
+                    return existing
+                self._conn.execute(
+                    """
+                    INSERT INTO idempotent_operations (
+                        operation_id, action_type, actor, payload_hash,
+                        status, result_json, external_id, error_message,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        operation_id,
+                        action_type,
+                        actor,
+                        payload_hash,
+                        status,
+                        result_json,
+                        external_id,
+                        error_message,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                return None
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _cached_op_result(row: sqlite3.Row) -> dict[str, Any]:
+        if row["result_json"]:
+            cached = json.loads(row["result_json"])
+            if isinstance(cached, dict):
+                return {**cached, "deduplicated": True}
+        return {
+            "status": row["status"],
+            "operation_id": row["operation_id"],
+            "external_id": row["external_id"],
+            "error": row["error_message"],
+            "deduplicated": True,
+        }
+
+    async def execute_idempotent_op(
+        self,
+        *,
+        operation_id: str,
+        op_type: str,
+        payload_hash: str,
+        runner: Callable[[], Awaitable[dict[str, Any]]],
+        actor: str = "mcp",
+    ) -> dict[str, Any]:
+        existing = self._get_idempotent_op_row(operation_id)
+        if existing is not None:
+            if existing["action_type"] != op_type or existing["payload_hash"] != payload_hash:
+                from zzhuan.mcp import IdempotencyConflictError
+
+                raise IdempotencyConflictError(
+                    f"operation_id '{operation_id}' was already used with different arguments"
+                )
+            return self._cached_op_result(existing)
+
+        try:
+            result = await runner()
+        except Exception as exc:
+            now_iso = _utc_now_iso()
+            failed_payload = {
+                "status": "failed",
+                "operation_id": operation_id,
+                "error": str(exc),
+            }
+            self._save_idempotent_op_if_absent(
+                operation_id=operation_id,
+                action_type=op_type,
+                actor=actor,
+                payload_hash=payload_hash,
+                status="failed",
+                result_json=json.dumps(failed_payload, ensure_ascii=False, separators=(",", ":")),
+                external_id=None,
+                error_message=str(exc),
+                now_iso=now_iso,
+            )
+            raise
+
+        raw_status = str(result.get("status") or "succeeded")
+        if raw_status == "pending_verification":
+            db_status = "pending_verification"
+        elif raw_status == "failed":
+            db_status = "failed"
+        else:
+            db_status = "succeeded"
+
+        external_id_val = (
+            result.get("quest_id")
+            or result.get("memory_id")
+            or result.get("external_id")
+        )
+        external_id = str(external_id_val) if external_id_val is not None else None
+        error_message = str(result["error"]) if result.get("error") is not None else None
+        result_json = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        now_iso = _utc_now_iso()
+
+        raced = self._save_idempotent_op_if_absent(
+            operation_id=operation_id,
+            action_type=op_type,
+            actor=actor,
+            payload_hash=payload_hash,
+            status=db_status,
+            result_json=result_json,
+            external_id=external_id,
+            error_message=error_message,
+            now_iso=now_iso,
+        )
+        if raced is not None:
+            if raced["action_type"] != op_type or raced["payload_hash"] != payload_hash:
+                from zzhuan.mcp import IdempotencyConflictError
+
+                raise IdempotencyConflictError(
+                    f"operation_id '{operation_id}' was already used with different arguments"
+                )
+            return self._cached_op_result(raced)
+
+        return {**result, "deduplicated": False}
+
+    def get_idempotent_operation(self, operation_id: str) -> dict[str, Any] | None:
+        row = self._get_idempotent_op_row(operation_id)
+        if row is None:
+            return None
+        return self._row_to_operation(row)
+
+    def list_idempotent_operations(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        where_sql = "status = ?" if status is not None else "1 = 1"
+        params = [status] if status is not None else []
+        with self._lock:
+            total = self._conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM idempotent_operations WHERE {where_sql}",
+                params,
+            ).fetchone()["cnt"]
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM idempotent_operations
+                WHERE {where_sql}
+                ORDER BY updated_at DESC, operation_id ASC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+        items = [self._row_to_operation(r) for r in rows]
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+        }

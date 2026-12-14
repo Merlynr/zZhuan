@@ -11,7 +11,7 @@ import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Response, status
 
 from zzhuan.adapters import HellomanAdapter, StockWebAdapter
-from zzhuan.auth import Principal, require_scope
+from zzhuan.auth import Principal, get_current_principal, require_scope
 from zzhuan.config import Settings, load_settings
 from zzhuan.db import (
     Database,
@@ -21,6 +21,8 @@ from zzhuan.db import (
     EventIn,
 )
 from zzhuan.delivery import DeliveryOutcome, SleepFn, TelegramSender, WebhookSender
+from zzhuan.mcp import create_mcp_router
+from zzhuan.nowledge import HellomanQuestClient, NowledgeMemClient
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +193,8 @@ def create_app(
     *,
     http_client: httpx.AsyncClient | None = None,
     sleep_fn: SleepFn | None = None,
+    nowledge_client: NowledgeMemClient | None = None,
+    quest_client: HellomanQuestClient | None = None,
 ) -> FastAPI:
     resolved_settings = settings or load_settings()
     resolved_sleep: SleepFn = sleep_fn or asyncio.sleep
@@ -292,9 +296,34 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    resolved_nowledge_client = nowledge_client
+    if resolved_nowledge_client is None and resolved_settings.nowledge_mem.base_url:
+        resolved_nowledge_client = NowledgeMemClient(
+            resolved_settings.nowledge_mem.base_url,
+            token=resolved_settings.nowledge_mem.resolved_token(),
+            token_env=resolved_settings.nowledge_mem.token_env,
+            default_space=resolved_settings.nowledge_mem.default_space,
+            timeout_seconds=resolved_settings.nowledge_mem.timeout_seconds,
+            client=http_client,
+        )
+
+    resolved_quest_client = quest_client
+    if resolved_quest_client is None and resolved_settings.helloman.base_url:
+        resolved_quest_client = HellomanQuestClient(
+            resolved_settings.helloman.base_url,
+            token=resolved_settings.helloman.resolved_token(),
+            token_env=resolved_settings.helloman.token_env,
+            dispatch_path=resolved_settings.helloman.quest_path,
+            client=http_client,
+        )
+
     app.state.settings = resolved_settings
     app.state.http_client = http_client
     app.state.sleep_fn = resolved_sleep
+    app.state.nowledge_client = resolved_nowledge_client
+    app.state.quest_client = resolved_quest_client
+
+    app.include_router(create_mcp_router())
 
     def get_db() -> Database:
         return app.state.db
@@ -557,6 +586,46 @@ def create_app(
                 detail=str(exc),
             ) from exc
         return {"delivery": updated.model_dump()}
+
+    def _require_operations_read(
+        principal: Principal = Depends(get_current_principal),
+    ) -> Principal:
+        if not (principal.has_scope("events:read") or principal.has_scope("deliveries:read")):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing required scope: events:read or deliveries:read",
+            )
+        return principal
+
+    @app.get("/v1/operations")
+    def list_operations(
+        status_filter: str | None = Query(default=None, alias="status"),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        principal: Principal = Depends(_require_operations_read),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        return db.list_idempotent_operations(
+            status=status_filter,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/v1/operations/{operation_id}")
+    def get_operation(
+        operation_id: str,
+        principal: Principal = Depends(_require_operations_read),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        op = db.get_idempotent_operation(operation_id)
+        if op is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Operation '{operation_id}' not found",
+            )
+        return op
 
     return app
 

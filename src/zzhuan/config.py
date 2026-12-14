@@ -54,10 +54,43 @@ class UpstreamSyncConfig(BaseModel):
     token: str | None = None
     token_env: str | None = None
     interval_seconds: float = Field(default=60.0, gt=0.0)
+    quest_path: str = "/api/quests"
 
     def resolved_token(self) -> str | None:
         if self.token:
             return self.token
+        if self.token_env:
+            return os.environ.get(self.token_env)
+        return None
+
+
+class NowledgeMemConfig(BaseModel):
+    """Configuration for Nowledge Mem upstream client."""
+
+    base_url: str = ""
+    token: str | None = None
+    token_env: str | None = None
+    default_space: str | None = None
+    timeout_seconds: float = Field(default=10.0, gt=0.0)
+
+    def resolved_token(self) -> str | None:
+        if self.token:
+            return self.token
+        if self.token_env:
+            return os.environ.get(self.token_env)
+        return None
+
+
+class ExternalMcpServer(BaseModel):
+    """Configuration for an external MCP server."""
+
+    name: str
+    url: str
+    token_env: str | None = None
+    allowed_tools: list[str] = Field(default_factory=list)
+    write_tools: list[str] = Field(default_factory=list)
+
+    def resolved_token(self) -> str | None:
         if self.token_env:
             return os.environ.get(self.token_env)
         return None
@@ -75,6 +108,8 @@ class Settings(BaseModel):
     retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
     stock_web: UpstreamSyncConfig = Field(default_factory=UpstreamSyncConfig)
     helloman: UpstreamSyncConfig = Field(default_factory=UpstreamSyncConfig)
+    nowledge_mem: NowledgeMemConfig = Field(default_factory=NowledgeMemConfig)
+    external_mcp_servers: list[ExternalMcpServer] = Field(default_factory=list)
     enable_background_workers: bool = False
 
     @property

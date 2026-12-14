@@ -19,6 +19,20 @@ enabled = false
 base_url = "https://helloman.example.invalid"
 token_env = "HELLOMAN_TOKEN"
 interval_seconds = 60.0
+quest_path = "/api/quests"
+
+[nowledge_mem]
+base_url = "https://nowledge.example.invalid"
+token_env = "NOWLEDGE_MEM_TOKEN"
+default_space = "default"
+timeout_seconds = 10.0
+
+[[external_mcp_servers]]
+name = "example-external-mcp"
+url = "https://mcp.example.invalid/mcp"
+token_env = "EXTERNAL_MCP_TOKEN"
+allowed_tools = ["search"]
+write_tools = []
 
 [[telegram_bots]]
 alias = "ops-bot"
@@ -35,7 +49,7 @@ name = "sim-app"
 token_env = "ZZHUAN_TOKEN_SIM_APP"
 allowed_write_sources = ["sim-app", "stock-web", "helloman"]
 allowed_read_sources = ["*"]
-scopes = ["events:write", "events:read", "deliveries:read", "deliveries:write"]
+scopes = ["events:write", "events:read", "deliveries:read", "deliveries:write", "mcp:write"]
 
 [[forward_rules]]
 name = "sim-webhook"
