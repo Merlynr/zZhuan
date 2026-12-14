@@ -1,5 +1,7 @@
 timezone = "Asia/Shanghai"
 db_path = "./data/zzhuan.db"
+retention_days = 90
+backup_dir = "./backups"
 enable_background_workers = false
 
 [retry_policy]
@@ -69,12 +71,21 @@ topic_id = 42
 name = "sim-webhook"
 url = "https://example.invalid/webhook"
 
+# Available scopes: events:write, events:read, deliveries:read, deliveries:write, mcp:write, ai:use, admin:manage (or "*" for all)
+# Grant `admin:manage` only to operator credentials authorized to call `/v1/admin/backup` and `/v1/admin/retention/prune`.
 [[credentials]]
 name = "sim-app"
 token_env = "ZZHUAN_TOKEN_SIM_APP"
 allowed_write_sources = ["sim-app", "stock-web", "helloman"]
 allowed_read_sources = ["*"]
 scopes = ["events:write", "events:read", "deliveries:read", "deliveries:write", "mcp:write", "ai:use"]
+
+# [[credentials]]
+# name = "ops-admin"
+# token_env = "ZZHUAN_TOKEN_ADMIN"
+# allowed_write_sources = ["*"]
+# allowed_read_sources = ["*"]
+# scopes = ["admin:manage"]
 
 [[forward_rules]]
 name = "sim-webhook"

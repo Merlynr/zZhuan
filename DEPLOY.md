@@ -1,0 +1,224 @@
+# zZhuan Deployment & Operations Guide
+
+Concise operator guide for running the `zzhuan` Personal Information Hub on a single VPS using Docker Compose, Cloudflare Tunnel, and SQLite backup/restore tools.
+
+---
+
+## 1. VPS Prerequisites
+
+- Linux VPS (Ubuntu/Debian recommended) with:
+  - Docker Engine & Docker Compose v2 (`docker compose version`)
+  - `cloudflared` installed on the host (or via Docker) for Cloudflare Tunnel HTTPS ingress
+  - `curl` for health and endpoint checks
+- Outbound HTTPS connectivity from the container to configured upstreams (`stock-web`, `helloman`, `Nowledge Mem`, Telegram Bot API, OpenAI-compatible LLM APIs).
+- Keep port `8000` bound to loopback (`127.0.0.1:8000:8000` in `docker-compose.yml`); expose externally only through Cloudflare Tunnel or a TLS reverse proxy.
+
+---
+
+## 2. Prepare `.env` and `config.local.toml` (Outside Git)
+
+Both `.env` and `config.local.toml` are listed in `.gitignore` and must stay outside version control.
+
+1. **Create `config.local.toml`** from `config.example.toml`:
+
+   ```bash
+   cp config.example.toml config.local.toml
+   chmod 600 config.local.toml
+   ```
+
+   Review and customize `config.local.toml`:
+   - `timezone = "Asia/Shanghai"`
+   - `enable_background_workers = true` (enable if the container should run periodic upstream sync and delivery retry workers)
+   - `[[credentials]]`: define separate tokens (`token_env`) per app/client with least-privilege `allowed_write_sources`, `allowed_read_sources`, and `scopes` (`events:write`, `events:read`, `deliveries:read`, `deliveries:write`, `mcp:write`, `ai:use`)
+   - `[stock_web]`, `[helloman]`, `[nowledge_mem]`, `[[telegram_bots]]`, `[[webhook_targets]]`, `[[forward_rules]]`, `[[ai_models]]`
+   - Note: `docker-compose.yml` mounts `./config.local.toml` to `/app/config.toml:ro` and sets `ZZHUAN_CONFIG_PATH=/app/config.toml` and `ZZHUAN_DB_PATH=/data/zzhuan.db` (overriding `db_path` in the TOML file).
+
+2. **Create `.env`** with the environment variables referenced by `token_env` / `api_key_env` in `config.local.toml`:
+
+   ```bash
+   cat <<'EOF' > .env
+   # Service credentials (referenced by [[credentials]].token_env)
+   ZZHUAN_TOKEN_SIM_APP=replace-with-strong-random-token
+
+   # Upstream integrations
+   STOCK_WEB_TOKEN=replace-if-enabled
+   HELLOMAN_TOKEN=replace-if-enabled
+   NOWLEDGE_MEM_TOKEN=replace-if-enabled
+
+   # Telegram & LLM keys
+   TELEGRAM_BOT_TOKEN_OPS=replace-with-bot-token
+   OPENAI_API_KEY=replace-with-llm-key
+   LOCAL_LLM_API_KEY=not-needed-or-local-key
+
+   # Optional retention default for python -m zzhuan.backup prune
+   ZZHUAN_RETENTION_DAYS=30
+   EOF
+   chmod 600 .env
+   ```
+
+---
+
+## 3. Build and Start the Service
+
+```bash
+docker compose up -d --build
+```
+
+Verify container health and runtime status:
+
+```bash
+docker compose ps
+docker compose logs -f --tail=50 zzhuan
+curl -fsS http://127.0.0.1:8000/health
+```
+
+`GET /health` returns DB counts, sync cursors, delivery queue counts, and `timezone` (`Asia/Shanghai`) without requiring Bearer auth.
+
+To update after pulling code or editing `config.local.toml` / `.env`:
+
+```bash
+docker compose up -d --build
+```
+
+---
+
+## 4. Cloudflare Tunnel Setup & `/mcp` Verification
+
+### 4.1 Tunnel Ingress
+
+In `/etc/cloudflared/config.yml` (or Cloudflare Zero Trust Dashboard), route your public hostname to the local loopback port:
+
+```yaml
+tunnel: <YOUR-TUNNEL-ID>
+credentials-file: /etc/cloudflared/<YOUR-TUNNEL-ID>.json
+
+ingress:
+  - hostname: hub.example.com
+    service: http://127.0.0.1:8000
+  - service: http_status:404
+```
+
+Restart `cloudflared` and ensure DNS routes `hub.example.com` to the tunnel. Do not add Cloudflare Access login pages in front of `/mcp` or `/v1/*` if headless MCP/API clients authenticate via `Authorization: Bearer <token>` (or configure Service Tokens if using Access).
+
+### 4.2 Verify Auth, Streamable HTTP, SSE, and Reconnect over Tunnel
+
+Set your public URL and an MCP-enabled Bearer token (`events:read`, and `mcp:write` if testing write tools):
+
+```bash
+export HUB_URL="https://hub.example.com"
+export MCP_TOKEN="your-bearer-token"
+```
+
+1. **Auth rejection check (expect HTTP `401`)**:
+
+   ```bash
+   curl -i -s -X POST "$HUB_URL/mcp" \
+     -H "Content-Type: application/json" \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+   ```
+
+2. **Initialize MCP session (expect HTTP `200` + `Mcp-Session-Id` header)**:
+
+   ```bash
+   curl -i -s -X POST "$HUB_URL/mcp" \
+     -H "Authorization: Bearer $MCP_TOKEN" \
+     -H "Content-Type: application/json" \
+     -H "Accept: application/json, text/event-stream" \
+     -d '{
+       "jsonrpc": "2.0",
+       "id": 1,
+       "method": "initialize",
+       "params": {
+         "protocolVersion": "2025-11-25",
+         "capabilities": {},
+         "clientInfo": {"name": "smoke-check", "version": "1.0"}
+       }
+     }'
+   ```
+
+   Save the returned `mcp-session-id` response header as `MCP_SESSION_ID`.
+
+3. **Send `notifications/initialized` (expect HTTP `202`)**:
+
+   ```bash
+   export MCP_SESSION_ID="<session-id-from-step-2>"
+   curl -i -s -X POST "$HUB_URL/mcp" \
+     -H "Authorization: Bearer $MCP_TOKEN" \
+     -H "Content-Type: application/json" \
+     -H "Mcp-Session-Id: $MCP_SESSION_ID" \
+     -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+   ```
+
+4. **Verify SSE (`text/event-stream`) response through Tunnel**:
+
+   ```bash
+   curl -N -i -s -X POST "$HUB_URL/mcp" \
+     -H "Authorization: Bearer $MCP_TOKEN" \
+     -H "Content-Type: application/json" \
+     -H "Accept: text/event-stream" \
+     -H "Mcp-Session-Id: $MCP_SESSION_ID" \
+     -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+   ```
+
+   Expect `Content-Type: text/event-stream` and an `event: message` payload containing the tool list (`query_events`, `get_review_context`, `list_helloman_tasks`, `search_memories`, `dispatch_quest`, `save_memory`).
+
+5. **Verify session reconnect behavior**:
+
+   MCP sessions are held in-memory; after a container restart (`docker compose restart zzhuan`) or `DELETE /mcp`, reusing the old `Mcp-Session-Id` returns HTTP `404` with JSON-RPC `-32001` (`Invalid or expired Mcp-Session-Id`). Clients should treat `404` on `/mcp` as a signal to re-run `initialize` and obtain a new `Mcp-Session-Id`. All hub events, sync cursors, deliveries, and `idempotent_operations` persist in `/data/zzhuan.db`.
+
+---
+
+## 5. SQLite Backup, Pruning, and Restore (`python -m zzhuan.backup`)
+
+The container persists SQLite at `/data/zzhuan.db` (WAL mode). Always use `zzhuan.backup` rather than copying `.db` files directly while the service is running.
+
+### 5.1 Integrity Check
+
+```bash
+docker compose exec zzhuan python -m zzhuan.backup verify /data/zzhuan.db
+```
+
+### 5.2 Online Atomic Backup
+
+Creates a WAL-safe backup via `sqlite3.Connection.backup()`, verifies integrity, and writes a timestamped file (`zzhuan-YYYYMMDDTHHMMSSZ.db`) when given a directory:
+
+```bash
+mkdir -p ./backups
+docker compose exec zzhuan mkdir -p /data/backups
+docker compose exec zzhuan python -m zzhuan.backup backup /data/zzhuan.db /data/backups
+docker compose cp zzhuan:/data/backups/. ./backups/
+```
+
+Example host cron entry (daily at 03:15):
+
+```cron
+15 3 * * * cd /path/to/zZhuan && docker compose exec -T zzhuan python -m zzhuan.backup backup /data/zzhuan.db /data/backups >> /var/log/zzhuan-backup.log 2>&1
+```
+
+### 5.3 Retention Pruning
+
+Deletes expired `events` (cascading to `deliveries`), `ai_usage_logs`, and terminal `idempotent_operations` (`succeeded`/`failed`, preserving `pending_verification`) older than `--retention-days` (defaults to `ZZHUAN_RETENTION_DAYS` or `30`).
+
+Preview first with `--dry-run`:
+
+```bash
+docker compose exec zzhuan python -m zzhuan.backup prune /data/zzhuan.db --retention-days 30 --dry-run
+docker compose exec zzhuan python -m zzhuan.backup prune /data/zzhuan.db --retention-days 30
+```
+
+### 5.4 Restore from Backup
+
+Stop the running `zzhuan` container before restoring so no active writer holds `/data/zzhuan.db`:
+
+```bash
+docker compose stop zzhuan
+
+docker compose run --rm --no-deps \
+  -v "$(pwd)/backups:/backups:ro" \
+  zzhuan python -m zzhuan.backup restore /backups/<backup-file>.db /data/zzhuan.db
+
+docker compose up -d zzhuan
+curl -fsS http://127.0.0.1:8000/health
+```
+
+`restore` verifies the backup file first, replaces the target cleanly (clearing stale `-wal`/`-shm`/`-journal` sidecars), and re-verifies the restored database before exiting.

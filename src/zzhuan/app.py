@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Response, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -22,6 +25,7 @@ from zzhuan.ai import (
     AiUsageRecord,
 )
 from zzhuan.auth import Principal, get_current_principal, require_scope
+from zzhuan.backup import BackupError, backup_sqlite, prune_expired_data
 from zzhuan.config import Settings, load_settings
 from zzhuan.db import (
     Database,
@@ -36,6 +40,20 @@ from zzhuan.nowledge import HellomanQuestClient, NowledgeMemClient
 from zzhuan.review import generate_review_report
 
 logger = logging.getLogger(__name__)
+access_logger = logging.getLogger("zzhuan.access")
+
+
+class AdminBackupRequest(BaseModel):
+    """Optional JSON body parameters for on-demand SQLite backup."""
+
+    target_path: str | None = None
+
+
+class AdminPruneRequest(BaseModel):
+    """Optional JSON body parameters for retention pruning."""
+
+    retention_days: int | None = Field(default=None, ge=0)
+    dry_run: bool = False
 
 
 class WeeklyReportRequest(BaseModel):
@@ -362,6 +380,39 @@ def create_app(
     app.state.nowledge_client = resolved_nowledge_client
     app.state.quest_client = resolved_quest_client
     app.state.ai_gateway = ai_gateway
+
+    @app.middleware("http")
+    async def access_log_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        incoming_id = request.headers.get("X-Request-Id", "").strip()
+        request_id = incoming_id or str(uuid.uuid4())
+        request.state.request_id = request_id
+        start = time.perf_counter()
+        status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            response.headers["X-Request-Id"] = request_id
+            return response
+        finally:
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            access_logger.info(
+                "request_id=%s method=%s path=%s status_code=%d latency_ms=%.2f",
+                request_id,
+                request.method,
+                request.url.path,
+                status_code,
+                latency_ms,
+                extra={
+                    "request_id": request_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": status_code,
+                    "latency_ms": latency_ms,
+                },
+            )
 
     app.include_router(create_mcp_router())
 
@@ -863,6 +914,69 @@ def create_app(
             memory_limit=eff_memory_limit,
             max_events=eff_max_events,
         )
+
+    @app.post("/v1/admin/backup")
+    def admin_backup(
+        body: AdminBackupRequest | None = Body(default=None),
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        raw_target = body.target_path.strip() if body is not None and body.target_path else ""
+        if raw_target:
+            target: str | Path = raw_target
+        else:
+            backup_dir = Path(resolved_settings.backup_dir)
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            target = backup_dir
+        try:
+            return backup_sqlite(db.db_path, target)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        except (FileNotFoundError, BackupError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            ) from exc
+
+    @app.post("/v1/admin/retention/prune")
+    def admin_prune_retention(
+        body: AdminPruneRequest | None = Body(default=None),
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        effective_retention_days = (
+            body.retention_days
+            if body is not None and body.retention_days is not None
+            else resolved_settings.retention_days
+        )
+        effective_dry_run = body.dry_run if body is not None else False
+        try:
+            deleted = prune_expired_data(
+                db.db_path,
+                effective_retention_days,
+                dry_run=effective_dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            ) from exc
+        return {
+            "path": str(db.db_path),
+            "retention_days": effective_retention_days,
+            "dry_run": effective_dry_run,
+            "deleted": deleted,
+        }
 
     return app
 

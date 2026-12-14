@@ -105,6 +105,8 @@ class Settings(BaseModel):
 
     timezone: str = "Asia/Shanghai"
     db_path: str = "./data/zzhuan.db"
+    retention_days: int = Field(default=90, ge=0)
+    backup_dir: str = "./backups"
     credentials: list[SourceCredential] = Field(default_factory=list)
     forward_rules: list[ForwardRule] = Field(default_factory=list)
     telegram_bots: list[TelegramTarget] = Field(default_factory=list)
@@ -169,6 +171,10 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         data["db_path"] = env_db
     if env_tz := os.environ.get("ZZHUAN_TIMEZONE"):
         data["timezone"] = env_tz
+    if env_retention := os.environ.get("ZZHUAN_RETENTION_DAYS"):
+        data["retention_days"] = int(env_retention)
+    if env_backup_dir := os.environ.get("ZZHUAN_BACKUP_DIR"):
+        data["backup_dir"] = env_backup_dir
 
     settings = Settings.model_validate(data)
     # Validate timezone early on startup.
