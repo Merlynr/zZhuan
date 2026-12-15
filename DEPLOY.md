@@ -19,6 +19,8 @@ Concise operator guide for running the `zzhuan` Personal Information Hub on a si
 
 On first deployment, `deploy.sh` creates `config.local.toml` from the example and an empty `.env` if missing, then validates Compose, builds the image, starts the service, and waits for its health check. It preserves existing files and never overwrites user configuration.
 
+On subsequent upgrades, running `./deploy.sh` again automatically runs `git pull --ff-only` (if an upstream branch is configured), backs up `/data/zzhuan.db` to `/data/backups` when the container is running, rebuilds and recreates the service, and includes `docker-compose.cloudflare.yml` whenever `CLOUDFLARE_TUNNEL_TOKEN` is set in `.env`. Use `--no-pull` or `--no-backup` to skip those steps.
+
 ```bash
 ./deploy.sh
 ```

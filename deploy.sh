@@ -5,6 +5,30 @@ umask 077
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
+ORIG_ARGS=("$@")
+DO_PULL=true
+DO_BACKUP=true
+
+while (($# > 0)); do
+  case "$1" in
+    --no-pull) DO_PULL=false ;;
+    --no-backup) DO_BACKUP=false ;;
+    -h|--help)
+      cat <<'EOF'
+用法: ./deploy.sh [--no-pull] [--no-backup]
+  --no-pull    跳过 git pull --ff-only（使用当前本地代码部署）
+  --no-backup  跳过升级前的 SQLite 在线备份
+EOF
+      exit 0
+      ;;
+    *)
+      printf '未知参数：%s（使用 --help 查看说明）\n' "$1" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
 fail() {
   printf '部署失败：%s\n' "$*" >&2
   exit 1
@@ -13,6 +37,24 @@ fail() {
 command -v docker >/dev/null 2>&1 || fail "未找到 Docker，请先安装并启动 Docker Engine。"
 docker compose version >/dev/null 2>&1 || fail "需要 Docker Compose v2（docker compose）。"
 docker info >/dev/null 2>&1 || fail "无法连接 Docker Engine；请启动 Docker 服务后重试。"
+
+if [[ "$DO_PULL" == true && -d .git ]] && command -v git >/dev/null 2>&1; then
+  if git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+      fail "检测到未提交的本地代码改动，请先提交/暂存后再升级，或使用 ./deploy.sh --no-pull。"
+    fi
+    old_rev="$(git rev-parse HEAD)"
+    printf '正在拉取最新代码……\n'
+    git pull --ff-only || fail "git pull --ff-only 失败；请检查分支或网络状态。"
+    new_rev="$(git rev-parse HEAD)"
+    if [[ "$old_rev" != "$new_rev" ]] && git diff --name-only "$old_rev" "$new_rev" | grep -qx 'deploy.sh'; then
+      printf '检测到 deploy.sh 已更新，重新加载新脚本执行……\n'
+      exec bash "$0" --no-pull ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+    fi
+  else
+    printf '当前分支未配置上游跟踪分支，跳过自动拉取。\n'
+  fi
+fi
 
 if [[ ! -f config.local.toml ]]; then
   [[ -f config.example.toml ]] || fail "找不到 config.example.toml。"
@@ -49,6 +91,16 @@ read_env_value() {
   ' .env
 }
 
+COMPOSE_ARGS=(-f docker-compose.yml)
+cf_token="${CLOUDFLARE_TUNNEL_TOKEN:-$(read_env_value CLOUDFLARE_TUNNEL_TOKEN)}"
+if [[ -n "$cf_token" && -f docker-compose.cloudflare.yml ]]; then
+  COMPOSE_ARGS+=(-f docker-compose.cloudflare.yml)
+fi
+
+dc() {
+  docker compose "${COMPOSE_ARGS[@]}" "$@"
+}
+
 port_is_busy() {
   local port="$1"
   command -v ss >/dev/null 2>&1 || return 1
@@ -81,18 +133,27 @@ host_port="$host_port_num"
 
 if port_is_busy "$host_port"; then
   # A listener from this Compose service is fine on repeat runs.
-  running_id="$(docker compose ps -q zzhuan 2>/dev/null || true)"
+  running_id="$(dc ps -q zzhuan 2>/dev/null || true)"
   if [[ -z "$running_id" ]]; then
     fail "主机端口 $host_port 已被其他进程占用。请修改 .env 中的 ZZHUAN_HOST_PORT 后重试。"
   fi
 fi
 
-docker compose config -q || fail "Compose 配置校验失败；请检查 config.local.toml、.env 和 docker-compose.yml。"
+dc config -q || fail "Compose 配置校验失败；请检查 config.local.toml、.env 和 docker-compose.yml。"
+
+existing_id="$(dc ps -q zzhuan 2>/dev/null || true)"
+if [[ "$DO_BACKUP" == true && -n "$existing_id" ]]; then
+  if [[ "$(docker inspect --format '{{.State.Running}}' "$existing_id" 2>/dev/null || true)" == "true" ]]; then
+    printf '检测到运行中的实例，正在执行升级前 SQLite 在线备份……\n'
+    dc exec -T zzhuan sh -lc 'mkdir -p /data/backups && if [ -f /data/zzhuan.db ]; then python -m zzhuan.backup backup /data/zzhuan.db /data/backups; fi' \
+      || fail "升级前数据库备份失败（如确认跳过可加 --no-backup）。"
+  fi
+fi
 
 printf '正在构建并启动 zZhuan……\n'
-docker compose up -d --build
+dc up -d --build
 
-container_id="$(docker compose ps -q zzhuan)"
+container_id="$(dc ps -q zzhuan)"
 [[ -n "$container_id" ]] || fail "容器未创建；请运行 docker compose logs --tail=100 zzhuan 查看原因。"
 
 healthy=false
@@ -103,14 +164,14 @@ for _ in {1..60}; do
     break
   fi
   if [[ "$state" == "exited" || "$state" == "dead" ]]; then
-    docker compose logs --tail=100 zzhuan >&2
+    dc logs --tail=100 zzhuan >&2
     fail "容器状态为 $state。"
   fi
   sleep 2
 done
 
 if [[ "$healthy" != true ]]; then
-  docker compose logs --tail=100 zzhuan >&2
+  dc logs --tail=100 zzhuan >&2
   fail "等待健康检查超时。"
 fi
 
@@ -118,7 +179,7 @@ printf '服务已就绪：http://127.0.0.1:%s/health\n' "$host_port"
 
 TOKEN_MARKER="$ROOT_DIR/.bootstrap-tokens-shown"
 if [[ ! -f "$TOKEN_MARKER" ]]; then
-  token_lines="$(docker compose logs --no-color --tail=1000 zzhuan 2>&1 \
+  token_lines="$(dc logs --no-color --tail=1000 zzhuan 2>&1 \
     | grep -E 'APP_TOKEN(_[A-Z0-9_]+)?=|ADMIN_TOKEN=' || true)"
   if [[ -n "$token_lines" ]]; then
     printf '\n首次生成的令牌（请现在保存；脚本不会再次显示）：\n'
