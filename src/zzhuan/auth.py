@@ -59,6 +59,22 @@ def get_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
+def authenticate_token_value(
+    token: str,
+    settings: Settings,
+    database: object | None = None,
+) -> Principal | None:
+    """Resolve a raw token string against static credentials or bootstrap tokens."""
+    principal = _authenticate_token(token, settings.credentials)
+    if principal is None and database is not None:
+        generated_credential = database.authenticate_bootstrap_token(token)
+        if generated_credential is not None:
+            principal = _principal_from_credential(
+                SourceCredential.model_validate(generated_credential)
+            )
+    return principal
+
+
 def get_current_principal(
     request: Request,
     settings: Settings = Depends(get_settings),
@@ -75,16 +91,8 @@ def get_current_principal(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Empty Bearer token",
         )
-    principal = _authenticate_token(token, settings.credentials)
-    if principal is None:
-        database = getattr(request.app.state, "db", None)
-        generated_credential = (
-            database.authenticate_bootstrap_token(token) if database is not None else None
-        )
-        if generated_credential is not None:
-            principal = _principal_from_credential(
-                SourceCredential.model_validate(generated_credential)
-            )
+    database = getattr(request.app.state, "db", None)
+    principal = authenticate_token_value(token, settings, database)
     if principal is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

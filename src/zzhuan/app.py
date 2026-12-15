@@ -9,7 +9,8 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, status
@@ -25,10 +26,20 @@ from zzhuan.ai import (
     AiRateLimitError,
     AiUpstreamError,
     AiUsageRecord,
+    ModelAliasConfig,
 )
 from zzhuan.auth import Principal, get_current_principal, require_scope
 from zzhuan.backup import BackupError, backup_sqlite, prune_expired_data
-from zzhuan.config import DataRule, ForwardRule, Settings, SourceCredential, load_settings
+from zzhuan.config import (
+    DataRule,
+    ExternalMcpServer,
+    ForwardRule,
+    InboundWebhookConfig,
+    Settings,
+    SourceCredential,
+    UpstreamSyncConfig,
+    load_settings,
+)
 from zzhuan.db import (
     Database,
     DeliveryConflictError,
@@ -37,7 +48,15 @@ from zzhuan.db import (
     EventIn,
     EventOut,
 )
-from zzhuan.delivery import DeliveryOutcome, SleepFn, TelegramSender, WebhookSender
+from zzhuan.delivery import (
+    DeliveryOutcome,
+    RetryPolicy,
+    SleepFn,
+    TelegramSender,
+    TelegramTarget,
+    WebhookSender,
+    WebhookTarget,
+)
 from zzhuan.governance import sanitize_event_fields
 from zzhuan.mcp import create_mcp_router
 from zzhuan.inbound_webhook import create_inbound_webhook_router
@@ -63,24 +82,221 @@ class AdminPruneRequest(BaseModel):
     dry_run: bool = False
 
 
+class AdminUpstreamConfig(BaseModel):
+    """Non-secret connection settings for an upstream polling adapter."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    base_url: str = ""
+    token_env: str | None = None
+    access_client_id_env: str | None = None
+    access_client_secret_env: str | None = None
+    interval_seconds: float = Field(default=60.0, gt=0.0, le=86400.0)
+    quest_path: str = "/api/quests"
+
+
+class AdminNowledgeConfig(BaseModel):
+    """Non-secret connection settings for Nowledge Mem."""
+
+    model_config = ConfigDict(extra="forbid")
+    base_url: str = ""
+    token_env: str | None = None
+    default_space: str | None = None
+    timeout_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
+
+
+class AdminWebhookTargetConfig(BaseModel):
+    """Non-secret outbound webhook target settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=128)
+    url: str = Field(min_length=1, max_length=2048)
+    trusted_hosts: list[str] = Field(default_factory=list)
+    max_privacy_level: Literal["public", "internal", "personal", "sensitive", "secret"] = "personal"
+
+
+class AdminTelegramTargetConfig(BaseModel):
+    """Non-secret Telegram bot target settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    alias: str = Field(min_length=1, max_length=128)
+    token_env: str | None = None
+    chat_id: str | int
+    topic_id: int | None = None
+    message_thread_id: int | None = None
+    max_privacy_level: Literal["public", "internal", "personal", "sensitive", "secret"] = "personal"
+
+
+class AdminInboundWebhookConfig(BaseModel):
+    """Non-secret inbound webhook mapping settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    source: str = Field(min_length=1, max_length=128)
+    secret_env: str = Field(min_length=1, max_length=200)
+    field_paths: dict[str, str] = Field(default_factory=dict)
+    defaults: dict[str, Any] = Field(default_factory=dict)
+    max_skew_seconds: int = Field(default=300, ge=1, le=3600)
+
+
+class AdminAiModelConfig(BaseModel):
+    """Non-secret AI model alias settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    alias: str = Field(min_length=1, max_length=128)
+    base_url: str = Field(min_length=1, max_length=2048)
+    model: str = Field(min_length=1, max_length=200)
+    api_key_env: str | None = None
+    locality: Literal["local", "cloud"] = "cloud"
+    allowed_privacy_levels: list[Literal["public", "internal", "personal", "sensitive", "secret"]] | None = None
+    timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    max_output_tokens: int | None = Field(default=None, ge=1)
+    allowed_apps: list[str] = Field(default_factory=list)
+    allowed_sources: list[str] = Field(default_factory=list)
+    max_concurrency: int = Field(default=4, ge=1)
+    max_requests_per_app: int | None = Field(default=None, ge=0)
+
+
+class AdminExternalMcpConfig(BaseModel):
+    """Non-secret external MCP server settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=128)
+    url: str = Field(min_length=1, max_length=2048)
+    token_env: str | None = None
+    allowed_tools: list[str] = Field(default_factory=list)
+    read_tools: list[str] | None = None
+    write_tools: list[str] = Field(default_factory=list)
+
+
 class AdminRuntimeConfig(BaseModel):
     """Allowlisted runtime settings that contain no credentials or secret values."""
 
     model_config = ConfigDict(extra="forbid")
+    timezone: str | None = None
+    retry_policy: RetryPolicy | None = None
     forward_rules: list[ForwardRule] = Field(default_factory=list)
     data_rules: list[DataRule] = Field(default_factory=list)
     retention_days: int = Field(default=90, ge=0, le=3650)
     max_event_hops: int = Field(default=4, ge=1, le=8)
     prune_interval_seconds: int = Field(default=3600, ge=60, le=604800)
+    stock_web: AdminUpstreamConfig | None = None
+    helloman: AdminUpstreamConfig | None = None
+    nowledge_mem: AdminNowledgeConfig | None = None
+    webhook_targets: list[AdminWebhookTargetConfig] | None = None
+    telegram_bots: list[AdminTelegramTargetConfig] | None = None
+    inbound_webhooks: list[AdminInboundWebhookConfig] | None = None
+    ai_models: list[AdminAiModelConfig] | None = None
+    external_mcp_servers: list[AdminExternalMcpConfig] | None = None
+
+
+class AdminSchedulePatch(BaseModel):
+    """Partial update for toggling or tuning an existing schedule."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    interval_seconds: int | None = Field(default=None, ge=15, le=31_536_000)
+
+
+class AdminBatchRetryRequest(BaseModel):
+    """Optional list of failed delivery IDs to re-queue."""
+
+    delivery_ids: list[int] | None = None
+    limit: int = Field(default=50, ge=1, le=200)
 
 
 def _runtime_config_payload(settings: Settings) -> dict[str, Any]:
     return {
+        "timezone": settings.timezone,
+        "retry_policy": settings.retry_policy.model_dump(mode="json"),
         "forward_rules": [rule.model_dump(mode="json") for rule in settings.forward_rules],
         "data_rules": [rule.model_dump(mode="json") for rule in settings.data_rules],
         "retention_days": settings.retention_days,
         "max_event_hops": settings.max_event_hops,
         "prune_interval_seconds": settings.prune_interval_seconds,
+        "stock_web": {
+            "enabled": settings.stock_web.enabled,
+            "base_url": settings.stock_web.base_url,
+            "token_env": settings.stock_web.token_env,
+            "access_client_id_env": settings.stock_web.access_client_id_env,
+            "access_client_secret_env": settings.stock_web.access_client_secret_env,
+            "interval_seconds": settings.stock_web.interval_seconds,
+            "quest_path": settings.stock_web.quest_path,
+        },
+        "helloman": {
+            "enabled": settings.helloman.enabled,
+            "base_url": settings.helloman.base_url,
+            "token_env": settings.helloman.token_env,
+            "access_client_id_env": settings.helloman.access_client_id_env,
+            "access_client_secret_env": settings.helloman.access_client_secret_env,
+            "interval_seconds": settings.helloman.interval_seconds,
+            "quest_path": settings.helloman.quest_path,
+        },
+        "nowledge_mem": {
+            "base_url": settings.nowledge_mem.base_url,
+            "token_env": settings.nowledge_mem.token_env,
+            "default_space": settings.nowledge_mem.default_space,
+            "timeout_seconds": settings.nowledge_mem.timeout_seconds,
+        },
+        "webhook_targets": [
+            {
+                "name": target.name,
+                "url": target.url,
+                "trusted_hosts": list(target.trusted_hosts),
+                "max_privacy_level": target.max_privacy_level,
+            }
+            for target in settings.webhook_targets
+        ],
+        "telegram_bots": [
+            {
+                "alias": bot.alias,
+                "token_env": bot.token_env,
+                "chat_id": bot.chat_id,
+                "topic_id": bot.topic_id,
+                "message_thread_id": bot.message_thread_id,
+                "max_privacy_level": bot.max_privacy_level,
+            }
+            for bot in settings.telegram_bots
+        ],
+        "inbound_webhooks": [
+            {
+                "name": item.name,
+                "source": item.source,
+                "secret_env": item.secret_env,
+                "field_paths": dict(item.field_paths),
+                "defaults": dict(item.defaults),
+                "max_skew_seconds": item.max_skew_seconds,
+            }
+            for item in settings.inbound_webhooks
+        ],
+        "ai_models": [
+            {
+                "alias": model.alias,
+                "base_url": model.base_url,
+                "model": model.model,
+                "api_key_env": model.api_key_env,
+                "locality": model.locality,
+                "allowed_privacy_levels": model.allowed_privacy_levels,
+                "timeout_seconds": model.timeout_seconds,
+                "max_output_tokens": model.max_output_tokens,
+                "allowed_apps": list(model.allowed_apps),
+                "allowed_sources": list(model.allowed_sources),
+                "max_concurrency": model.max_concurrency,
+                "max_requests_per_app": model.max_requests_per_app,
+            }
+            for model in settings.ai_models
+        ],
+        "external_mcp_servers": [
+            {
+                "name": srv.name,
+                "url": srv.url,
+                "token_env": srv.token_env,
+                "allowed_tools": list(srv.allowed_tools),
+                "read_tools": list(srv.read_tools) if srv.read_tools is not None else None,
+                "write_tools": list(srv.write_tools),
+            }
+            for srv in settings.external_mcp_servers
+        ],
     }
 
 
@@ -142,6 +358,120 @@ def _apply_runtime_config(settings: Settings, values: dict[str, Any]) -> None:
     settings.retention_days = parsed.retention_days
     settings.max_event_hops = parsed.max_event_hops
     settings.prune_interval_seconds = parsed.prune_interval_seconds
+    if parsed.stock_web is not None:
+        settings.stock_web.enabled = parsed.stock_web.enabled
+        settings.stock_web.base_url = parsed.stock_web.base_url.strip()
+        settings.stock_web.token_env = parsed.stock_web.token_env
+        settings.stock_web.access_client_id_env = parsed.stock_web.access_client_id_env
+        settings.stock_web.access_client_secret_env = parsed.stock_web.access_client_secret_env
+        settings.stock_web.interval_seconds = parsed.stock_web.interval_seconds
+    if parsed.helloman is not None:
+        settings.helloman.enabled = parsed.helloman.enabled
+        settings.helloman.base_url = parsed.helloman.base_url.strip()
+        settings.helloman.token_env = parsed.helloman.token_env
+        settings.helloman.access_client_id_env = parsed.helloman.access_client_id_env
+        settings.helloman.access_client_secret_env = parsed.helloman.access_client_secret_env
+        settings.helloman.interval_seconds = parsed.helloman.interval_seconds
+        settings.helloman.quest_path = parsed.helloman.quest_path.strip() or "/api/quests"
+    if parsed.nowledge_mem is not None:
+        settings.nowledge_mem.base_url = parsed.nowledge_mem.base_url.strip()
+        settings.nowledge_mem.token_env = parsed.nowledge_mem.token_env
+        settings.nowledge_mem.default_space = parsed.nowledge_mem.default_space
+        settings.nowledge_mem.timeout_seconds = parsed.nowledge_mem.timeout_seconds
+    if parsed.timezone is not None:
+        ZoneInfo(parsed.timezone)
+        settings.timezone = parsed.timezone
+    if parsed.retry_policy is not None:
+        settings.retry_policy = parsed.retry_policy
+    if parsed.webhook_targets is not None:
+        existing_by_name = {item.name: item for item in settings.webhook_targets}
+        settings.webhook_targets = [
+            WebhookTarget(
+                name=item.name,
+                url=item.url.strip(),
+                trusted_hosts=list(item.trusted_hosts),
+                max_privacy_level=item.max_privacy_level,
+                allowed_fields=(
+                    list(existing_by_name[item.name].allowed_fields)
+                    if item.name in existing_by_name
+                    else WebhookTarget(name=item.name, url=item.url).allowed_fields
+                ),
+            )
+            for item in parsed.webhook_targets
+        ]
+    if parsed.telegram_bots is not None:
+        existing_bots = {item.alias: item for item in settings.telegram_bots}
+        settings.telegram_bots = [
+            TelegramTarget(
+                alias=item.alias,
+                token=existing_bots[item.alias].token if item.alias in existing_bots else None,
+                token_env=item.token_env,
+                chat_id=item.chat_id,
+                topic_id=item.topic_id,
+                message_thread_id=item.message_thread_id,
+                max_privacy_level=item.max_privacy_level,
+                allowed_fields=(
+                    list(existing_bots[item.alias].allowed_fields)
+                    if item.alias in existing_bots
+                    else TelegramTarget(alias=item.alias, chat_id=item.chat_id).allowed_fields
+                ),
+            )
+            for item in parsed.telegram_bots
+        ]
+    if parsed.inbound_webhooks is not None:
+        settings.inbound_webhooks = [
+            InboundWebhookConfig(
+                name=item.name,
+                source=item.source,
+                secret_env=item.secret_env,
+                field_paths=dict(item.field_paths),
+                defaults=dict(item.defaults),
+                max_skew_seconds=item.max_skew_seconds,
+            )
+            for item in parsed.inbound_webhooks
+        ]
+    if parsed.ai_models is not None:
+        existing_models = {item.alias: item for item in settings.ai_models}
+        settings.ai_models = [
+            ModelAliasConfig(
+                alias=item.alias,
+                base_url=item.base_url.strip(),
+                model=item.model,
+                locality=item.locality,
+                allowed_privacy_levels=item.allowed_privacy_levels,
+                api_key=existing_models[item.alias].api_key if item.alias in existing_models else None,
+                api_key_env=item.api_key_env,
+                timeout_seconds=item.timeout_seconds,
+                max_output_tokens=item.max_output_tokens,
+                allowed_apps=list(item.allowed_apps),
+                allowed_sources=list(item.allowed_sources),
+                allowed_fields=(
+                    list(existing_models[item.alias].allowed_fields)
+                    if item.alias in existing_models
+                    else ModelAliasConfig(alias=item.alias, base_url=item.base_url, model=item.model).allowed_fields
+                ),
+                allowed_memory_fields=(
+                    list(existing_models[item.alias].allowed_memory_fields)
+                    if item.alias in existing_models
+                    else ModelAliasConfig(alias=item.alias, base_url=item.base_url, model=item.model).allowed_memory_fields
+                ),
+                max_concurrency=item.max_concurrency,
+                max_requests_per_app=item.max_requests_per_app,
+            )
+            for item in parsed.ai_models
+        ]
+    if parsed.external_mcp_servers is not None:
+        settings.external_mcp_servers = [
+            ExternalMcpServer(
+                name=item.name,
+                url=item.url.strip(),
+                token_env=item.token_env,
+                allowed_tools=list(item.allowed_tools),
+                read_tools=list(item.read_tools) if item.read_tools is not None else None,
+                write_tools=list(item.write_tools),
+            )
+            for item in parsed.external_mcp_servers
+        ]
 
 
 class OperationResolutionRequest(BaseModel):
@@ -425,6 +755,85 @@ async def _process_due_digests(
     return {"processed": len(due), "sent": sent, "failed": failed}
 
 
+async def _execute_schedule_job(
+    app: FastAPI,
+    db: Database,
+    settings: Settings,
+    job: dict[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """Execute a single scheduled job action and return a brief summary."""
+    action = job["action"]
+    if action == "poll_stock":
+        return await _run_stock_web_sync(db, settings, app.state.stock_adapter_factory())
+    if action == "poll_helloman":
+        return await _run_helloman_sync(db, settings, app.state.helloman_adapter_factory())
+    if action == "process_deliveries":
+        return await _process_due_deliveries(
+            db, app.state.telegram_sender_factory(), app.state.webhook_sender_factory()
+        )
+    if action == "process_digests":
+        return await _process_due_digests(
+            db, app.state.telegram_sender_factory(), app.state.webhook_sender_factory()
+        )
+    if action == "emit_event":
+        event_data = dict(job["payload"]["event"])
+        event_data["source_event_id"] = (
+            f"{event_data['source_event_id']}:{job.get('next_run_at') or now.isoformat()}"
+        )[:256]
+        event = EventIn.model_validate(event_data)
+        governed = _govern_payload(event, settings, db)
+        if governed is not None:
+            rules = settings.match_forward_rules(governed.source, governed.event_type, governed.level)
+            _, created, dlv_count = db.ingest_event(governed, rules)
+            _mark_data_rule_cooldowns(governed, settings, db)
+            return {"action": action, "created": created, "deliveries_created": dlv_count}
+        return {"action": action, "dropped": True}
+    if action == "ai_review":
+        alias = job["payload"]["model_alias"]
+        ai_principal = Principal(
+            name="scheduled-ai-review",
+            allowed_write_sources=frozenset(),
+            allowed_read_sources=frozenset({"*"}),
+            scopes=frozenset({"ai:use", "events:read"}),
+            allowed_privacy_levels=frozenset({"public", "internal", "personal"}),
+        )
+        today = datetime.now(settings.zone).date()
+        days = int(job["payload"].get("lookback_days", 7))
+        report = await generate_review_report(
+            db,
+            ai_principal,
+            settings.zone,
+            date_from=today - timedelta(days=days - 1),
+            date_to=today,
+            nowledge_client=getattr(app.state, "nowledge_client", None),
+            memory_limit=10,
+            max_events=50,
+            use_ai=True,
+            ai_gateway=getattr(app.state, "ai_gateway", None),
+            model_alias=alias,
+        )
+        draft = report["draft"]
+        event = EventIn(
+            source="ai-review",
+            source_event_id=f"{job['name']}:{job.get('next_run_at') or now.isoformat()}",
+            event_type="review.digest",
+            occurred_at=now,
+            summary=draft[:2000] or "Scheduled AI review completed",
+            detail={"date_from": report.get("date_from"), "date_to": report.get("date_to"),
+                    "ai_used": report.get("ai_used", False), "citations": report.get("citations", {}),
+                    "fallback_draft": report.get("fallback_draft")},
+            privacy_level="personal",
+        )
+        governed = _govern_payload(event, settings, db)
+        if governed is not None:
+            db.ingest_event(governed, settings.match_forward_rules(
+                governed.source, governed.event_type, governed.level))
+            _mark_data_rule_cooldowns(governed, settings, db)
+        return {"action": action, "ai_used": report.get("ai_used", False)}
+    raise ValueError(f"Unsupported schedule action: {action}")
+
+
 async def _scheduled_loop(app: FastAPI, db: Database, settings: Settings) -> None:
     next_prune = time.monotonic() + settings.prune_interval_seconds
     while True:
@@ -432,68 +841,7 @@ async def _scheduled_loop(app: FastAPI, db: Database, settings: Settings) -> Non
         for job in db.due_schedules(now.isoformat(), limit=20):
             try:
                 action = job["action"]
-                if action == "poll_stock":
-                    await _run_stock_web_sync(db, settings, app.state.stock_adapter_factory())
-                elif action == "poll_helloman":
-                    await _run_helloman_sync(db, settings, app.state.helloman_adapter_factory())
-                elif action == "process_deliveries":
-                    await _process_due_deliveries(db, app.state.telegram_sender_factory(),
-                                                  app.state.webhook_sender_factory())
-                elif action == "process_digests":
-                    await _process_due_digests(db, app.state.telegram_sender_factory(),
-                                               app.state.webhook_sender_factory())
-                elif action == "emit_event":
-                    event_data = dict(job["payload"]["event"])
-                    event_data["source_event_id"] = (
-                        f"{event_data['source_event_id']}:{job['next_run_at']}"
-                    )[:256]
-                    event = EventIn.model_validate(event_data)
-                    governed = _govern_payload(event, settings, db)
-                    if governed is not None:
-                        rules = settings.match_forward_rules(governed.source, governed.event_type, governed.level)
-                        db.ingest_event(governed, rules)
-                        _mark_data_rule_cooldowns(governed, settings, db)
-                elif action == "ai_review":
-                    alias = job["payload"]["model_alias"]
-                    ai_principal = Principal(
-                        name="scheduled-ai-review",
-                        allowed_write_sources=frozenset(),
-                        allowed_read_sources=frozenset({"*"}),
-                        scopes=frozenset({"ai:use", "events:read"}),
-                        allowed_privacy_levels=frozenset({"public", "internal", "personal"}),
-                    )
-                    today = datetime.now(settings.zone).date()
-                    days = int(job["payload"].get("lookback_days", 7))
-                    report = await generate_review_report(
-                        db,
-                        ai_principal,
-                        settings.zone,
-                        date_from=today - timedelta(days=days - 1),
-                        date_to=today,
-                        nowledge_client=getattr(app.state, "nowledge_client", None),
-                        memory_limit=10,
-                        max_events=50,
-                        use_ai=True,
-                        ai_gateway=getattr(app.state, "ai_gateway", None),
-                        model_alias=alias,
-                    )
-                    draft = report["draft"]
-                    event = EventIn(
-                        source="ai-review",
-                        source_event_id=f"{job['name']}:{job['next_run_at']}",
-                        event_type="review.digest",
-                        occurred_at=now,
-                        summary=draft[:2000] or "Scheduled AI review completed",
-                        detail={"date_from": report.get("date_from"), "date_to": report.get("date_to"),
-                                "ai_used": report.get("ai_used", False), "citations": report.get("citations", {}),
-                                "fallback_draft": report.get("fallback_draft")},
-                        privacy_level="personal",
-                    )
-                    governed = _govern_payload(event, settings, db)
-                    if governed is not None:
-                        db.ingest_event(governed, settings.match_forward_rules(
-                            governed.source, governed.event_type, governed.level))
-                        _mark_data_rule_cooldowns(governed, settings, db)
+                await _execute_schedule_job(app, db, settings, job, now)
                 following = next_run(ScheduleIn.model_validate({
                     "name": job["name"], "kind": job["kind"], "action": action,
                     "interval_seconds": job["interval_seconds"], "run_at": job["run_at"],
@@ -515,19 +863,23 @@ async def _scheduled_loop(app: FastAPI, db: Database, settings: Settings) -> Non
         await asyncio.sleep(2)
 
 
-async def _background_loop(
+async def _dynamic_sync_loop(
     name: str,
-    interval_seconds: float,
+    get_cfg: Callable[[], UpstreamSyncConfig],
     fn: Callable[[], Awaitable[Any]],
 ) -> None:
     while True:
-        try:
-            await fn()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Background worker '%s' iteration failed", name)
-        await asyncio.sleep(interval_seconds)
+        cfg = get_cfg()
+        if cfg.enabled and cfg.base_url:
+            try:
+                await fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Background worker '%s' iteration failed", name)
+            await asyncio.sleep(max(1.0, cfg.interval_seconds))
+        else:
+            await asyncio.sleep(5.0)
 
 
 def create_app(
@@ -593,6 +945,7 @@ def create_app(
         active_admin_config = db.get_active_admin_config()
         if active_admin_config is not None:
             _apply_runtime_config(resolved_settings, active_admin_config["settings"])
+            _refresh_runtime_clients()
         _bootstrap_credentials(resolved_settings, db)
         app.state.settings = resolved_settings
         app.state.db = db
@@ -602,31 +955,29 @@ def create_app(
 
         tasks: list[asyncio.Task[None]] = []
         if resolved_settings.enable_background_workers:
-            if resolved_settings.stock_web.enabled and resolved_settings.stock_web.base_url:
-                tasks.append(
-                    asyncio.create_task(
-                        _background_loop(
-                            "stock-web-sync",
-                            resolved_settings.stock_web.interval_seconds,
-                            lambda: _run_stock_web_sync(db, resolved_settings, _build_stock_adapter()),
-                        )
-                    )
-                )
-            if resolved_settings.helloman.enabled and resolved_settings.helloman.base_url:
-                tasks.append(
-                    asyncio.create_task(
-                        _background_loop(
-                            "helloman-sync",
-                            resolved_settings.helloman.interval_seconds,
-                            lambda: _run_helloman_sync(db, resolved_settings, _build_helloman_adapter()),
-                        )
-                    )
-                )
             tasks.append(
                 asyncio.create_task(
-                    _background_loop(
+                    _dynamic_sync_loop(
+                        "stock-web-sync",
+                        lambda: resolved_settings.stock_web,
+                        lambda: _run_stock_web_sync(db, resolved_settings, _build_stock_adapter()),
+                    )
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
+                    _dynamic_sync_loop(
+                        "helloman-sync",
+                        lambda: resolved_settings.helloman,
+                        lambda: _run_helloman_sync(db, resolved_settings, _build_helloman_adapter()),
+                    )
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
+                    _dynamic_sync_loop(
                         "delivery-processor",
-                        5.0,
+                        lambda: UpstreamSyncConfig(enabled=True, base_url="local", interval_seconds=5.0),
                         lambda: _process_due_deliveries(
                             db, _build_telegram_sender(), _build_webhook_sender()
                         ),
@@ -649,26 +1000,37 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
-    resolved_nowledge_client = nowledge_client
-    if resolved_nowledge_client is None and resolved_settings.nowledge_mem.base_url:
-        resolved_nowledge_client = NowledgeMemClient(
-            resolved_settings.nowledge_mem.base_url,
-            token=resolved_settings.nowledge_mem.resolved_token(),
-            token_env=resolved_settings.nowledge_mem.token_env,
-            default_space=resolved_settings.nowledge_mem.default_space,
-            timeout_seconds=resolved_settings.nowledge_mem.timeout_seconds,
-            client=http_client,
-        )
+    def _refresh_runtime_clients() -> None:
+        gateway = getattr(app.state, "ai_gateway", None)
+        if gateway is not None:
+            gateway._aliases = {cfg.alias: cfg for cfg in resolved_settings.ai_models}
+        if nowledge_client is None:
+            app.state.nowledge_client = (
+                NowledgeMemClient(
+                    resolved_settings.nowledge_mem.base_url,
+                    token=resolved_settings.nowledge_mem.resolved_token(),
+                    token_env=resolved_settings.nowledge_mem.token_env,
+                    default_space=resolved_settings.nowledge_mem.default_space,
+                    timeout_seconds=resolved_settings.nowledge_mem.timeout_seconds,
+                    client=http_client,
+                )
+                if resolved_settings.nowledge_mem.base_url
+                else None
+            )
+        if quest_client is None:
+            app.state.quest_client = (
+                HellomanQuestClient(
+                    resolved_settings.helloman.base_url,
+                    token=resolved_settings.helloman.resolved_token(),
+                    token_env=resolved_settings.helloman.token_env,
+                    dispatch_path=resolved_settings.helloman.quest_path,
+                    client=http_client,
+                )
+                if resolved_settings.helloman.base_url
+                else None
+            )
 
-    resolved_quest_client = quest_client
-    if resolved_quest_client is None and resolved_settings.helloman.base_url:
-        resolved_quest_client = HellomanQuestClient(
-            resolved_settings.helloman.base_url,
-            token=resolved_settings.helloman.resolved_token(),
-            token_env=resolved_settings.helloman.token_env,
-            dispatch_path=resolved_settings.helloman.quest_path,
-            client=http_client,
-        )
+    _refresh_runtime_clients()
 
     app.state.settings = resolved_settings
     app.state.http_client = http_client
@@ -684,8 +1046,8 @@ def create_app(
         record_usage=_record_ai_usage,
     )
 
-    app.state.nowledge_client = resolved_nowledge_client
-    app.state.quest_client = resolved_quest_client
+    app.state.nowledge_client = getattr(app.state, "nowledge_client", nowledge_client)
+    app.state.quest_client = getattr(app.state, "quest_client", quest_client)
     app.state.stock_adapter_factory = _build_stock_adapter
     app.state.helloman_adapter_factory = _build_helloman_adapter
     app.state.telegram_sender_factory = _build_telegram_sender
@@ -753,6 +1115,98 @@ def create_app(
         stats["timezone"] = resolved_settings.timezone
         return stats
 
+    @app.get("/v1/admin/overview")
+    def admin_overview(
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        """Sanitized topology and capability overview without secrets."""
+        pending_ops = db.list_idempotent_operations(status="pending_verification", limit=1, offset=0)
+        return {
+            "principal": {
+                "name": principal.name,
+                "scopes": sorted(principal.scopes),
+            },
+            "timezone": resolved_settings.timezone,
+            "enable_background_workers": resolved_settings.enable_background_workers,
+            "pending_operations_total": pending_ops.get("total", 0),
+            "upstreams": {
+                "stock_web": {
+                    "enabled": resolved_settings.stock_web.enabled,
+                    "configured": bool(resolved_settings.stock_web.base_url),
+                    "base_url": resolved_settings.stock_web.base_url,
+                    "interval_seconds": resolved_settings.stock_web.interval_seconds,
+                },
+                "helloman": {
+                    "enabled": resolved_settings.helloman.enabled,
+                    "configured": bool(resolved_settings.helloman.base_url),
+                    "base_url": resolved_settings.helloman.base_url,
+                    "interval_seconds": resolved_settings.helloman.interval_seconds,
+                    "quest_path": resolved_settings.helloman.quest_path,
+                },
+                "nowledge_mem": {
+                    "configured": bool(resolved_settings.nowledge_mem.base_url),
+                    "base_url": resolved_settings.nowledge_mem.base_url,
+                    "default_space": resolved_settings.nowledge_mem.default_space,
+                    "timeout_seconds": resolved_settings.nowledge_mem.timeout_seconds,
+                },
+            },
+            "inbound_webhooks": [
+                {"name": item.name, "source": item.source, "max_skew_seconds": item.max_skew_seconds}
+                for item in resolved_settings.inbound_webhooks
+            ],
+            "targets": {
+                "telegram_bots": [
+                    {
+                        "alias": bot.alias,
+                        "chat_id": str(bot.chat_id),
+                        "topic_id": bot.topic_id or bot.message_thread_id,
+                        "max_privacy_level": bot.max_privacy_level,
+                    }
+                    for bot in resolved_settings.telegram_bots
+                ],
+                "webhook_targets": [
+                    {
+                        "name": target.name,
+                        "url": target.url,
+                        "trusted_hosts": target.trusted_hosts,
+                        "max_privacy_level": target.max_privacy_level,
+                    }
+                    for target in resolved_settings.webhook_targets
+                ],
+            },
+            "ai_models": [
+                {
+                    "alias": model.alias,
+                    "model": model.model,
+                    "locality": model.locality,
+                    "allowed_sources": model.allowed_sources,
+                    "allowed_privacy_levels": model.allowed_privacy_levels,
+                    "max_concurrency": model.max_concurrency,
+                    "max_requests_per_app": model.max_requests_per_app,
+                }
+                for model in resolved_settings.ai_models
+            ],
+            "external_mcp_servers": [
+                {
+                    "name": srv.name,
+                    "read_tools": srv.read_tools or [],
+                    "write_tools": srv.write_tools,
+                }
+                for srv in resolved_settings.external_mcp_servers
+            ],
+            "credentials": [
+                {
+                    "name": cred.name,
+                    "scopes": cred.scopes,
+                    "allowed_write_sources": cred.allowed_write_sources,
+                    "allowed_read_sources": cred.allowed_read_sources,
+                    "allowed_privacy_levels": cred.allowed_privacy_levels,
+                }
+                for cred in resolved_settings.credentials
+            ],
+        }
+
     @app.get("/v1/admin/audit/external-mcp")
     def list_external_mcp_audit(
         limit: int = Query(default=50, ge=1, le=200),
@@ -789,6 +1243,7 @@ def create_app(
         values = body.model_dump(mode="json")
         result = db.save_admin_config_revision(values, actor=principal.name, action="update")
         _apply_runtime_config(resolved_settings, values)
+        _refresh_runtime_clients()
         app.state.settings = resolved_settings
         return {**result, "history": db.list_admin_config_revisions()}
 
@@ -822,6 +1277,7 @@ def create_app(
             restored, actor=principal.name, action="rollback", based_on_revision=revision_id
         )
         _apply_runtime_config(resolved_settings, restored)
+        _refresh_runtime_clients()
         app.state.settings = resolved_settings
         return {**result, "history": db.list_admin_config_revisions()}
 
@@ -1484,6 +1940,72 @@ def create_app(
         if not db.delete_schedule(name):
             raise HTTPException(status_code=404, detail="schedule not found")
         return Response(status_code=204)
+
+    @app.patch("/v1/admin/schedules/{name}")
+    def patch_schedule(
+        name: str,
+        body: AdminSchedulePatch,
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        existing = db.get_schedule(name)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="schedule not found")
+        updated = ScheduleIn.model_validate({
+            "name": existing["name"],
+            "kind": existing["kind"],
+            "action": existing["action"],
+            "interval_seconds": (
+                body.interval_seconds
+                if body.interval_seconds is not None
+                else existing["interval_seconds"]
+            ),
+            "run_at": existing["run_at"],
+            "payload": existing["payload"],
+            "enabled": body.enabled if body.enabled is not None else bool(existing["enabled"]),
+        })
+        return db.upsert_schedule(updated.model_dump(mode="json"), next_run(updated).replace("+00:00", "Z"))
+
+    @app.post("/v1/admin/schedules/{name}/run")
+    async def run_schedule_now(
+        name: str,
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        job = db.get_schedule(name)
+        if job is None:
+            raise HTTPException(status_code=404, detail="schedule not found")
+        now = datetime.now(timezone.utc)
+        try:
+            result = await _execute_schedule_job(app, db, resolved_settings, job, now)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Schedule execution failed: {exc}") from exc
+        return {"name": name, "action": job["action"], "result": result}
+
+    @app.post("/v1/admin/deliveries/retry-failed")
+    def retry_failed_deliveries(
+        body: AdminBatchRetryRequest | None = Body(default=None),
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        req = body or AdminBatchRetryRequest()
+        if req.delivery_ids is not None:
+            target_ids = req.delivery_ids
+        else:
+            failed = db.list_deliveries(status="failed", limit=req.limit, offset=0)
+            target_ids = [item.id for item in failed["items"]]
+        retried: list[int] = []
+        skipped: list[int] = []
+        for delivery_id in target_ids:
+            try:
+                db.retry_delivery_manually(delivery_id)
+                retried.append(delivery_id)
+            except (DeliveryNotFoundError, DeliveryConflictError):
+                skipped.append(delivery_id)
+        return {"retried": retried, "skipped": skipped, "count": len(retried)}
 
     @app.post("/v1/admin/backup")
     def admin_backup(
