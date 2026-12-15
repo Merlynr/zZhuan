@@ -29,17 +29,14 @@ Both `.env` and `config.local.toml` are listed in `.gitignore` and must stay out
    Review and customize `config.local.toml`:
    - `timezone = "Asia/Shanghai"`
    - `enable_background_workers = true` (enable if the container should run periodic upstream sync and delivery retry workers)
-   - `[[credentials]]`: define separate tokens (`token_env`) per app/client with least-privilege `allowed_write_sources`, `allowed_read_sources`, and `scopes` (`events:write`, `events:read`, `deliveries:read`, `deliveries:write`, `mcp:write`, `ai:use`)
+   - `[[credentials]]`: define separate credentials per app/client with least-privilege `allowed_write_sources`, `allowed_read_sources`, and scopes. If a credential has no usable token, first startup generates one and prints it once. If there is no app writer or administrator credential, the service creates a restricted `APP_TOKEN` and an `ADMIN_TOKEN` automatically.
    - `[stock_web]`, `[helloman]`, `[nowledge_mem]`, `[[telegram_bots]]`, `[[webhook_targets]]`, `[[forward_rules]]`, `[[ai_models]]`
    - Note: `docker-compose.yml` mounts `./config.local.toml` to `/app/config.toml:ro` and sets `ZZHUAN_CONFIG_PATH=/app/config.toml` and `ZZHUAN_DB_PATH=/data/zzhuan.db` (overriding `db_path` in the TOML file).
 
-2. **Create `.env`** with the environment variables referenced by `token_env` / `api_key_env` in `config.local.toml`:
+2. **Create `.env`** with the environment variables referenced by upstream `token_env`, webhook `secret_env`, and model `api_key_env` values. App/admin tokens may be omitted to use first-start generation. Do not leave placeholder values such as `replace-with-strong-random-token`, because a non-empty configured value is treated as an existing secret.
 
    ```bash
    cat <<'EOF' > .env
-   # Service credentials (referenced by [[credentials]].token_env)
-   ZZHUAN_TOKEN_SIM_APP=replace-with-strong-random-token
-
    # Upstream integrations
    STOCK_WEB_TOKEN=replace-if-enabled
    HELLOMAN_TOKEN=replace-if-enabled
@@ -55,6 +52,8 @@ Both `.env` and `config.local.toml` are listed in `.gitignore` and must stay out
    EOF
    chmod 600 .env
    ```
+
+   Keep `.env` outside Git and use a distinct token for each explicitly configured credential. Compose requires the `.env` file to exist even if it is empty, so create it with `touch .env` when no external secrets are configured.
 
 ---
 
@@ -72,7 +71,17 @@ docker compose logs -f --tail=50 zzhuan
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-`GET /health` returns DB counts, sync cursors, delivery queue counts, and `timezone` (`Asia/Shanghai`) without requiring Bearer auth.
+On the first start, generated `APP_TOKEN` / `ADMIN_TOKEN` values appear in the `zzhuan` container startup logs. Copy and store them immediately; they are persisted as hashes and will not be printed again on restart. Read them with:
+
+```bash
+docker compose logs --no-color zzhuan
+```
+
+The public `/health` endpoint only returns `{"ok":true}`. Use an admin-scoped token for detailed status:
+
+```bash
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8000/v1/admin/health
+```
 
 To update after pulling code or editing `config.local.toml` / `.env`:
 
@@ -160,7 +169,7 @@ export MCP_TOKEN="your-bearer-token"
      -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
    ```
 
-   Expect `Content-Type: text/event-stream` and an `event: message` payload containing the tool list (`query_events`, `get_review_context`, `list_helloman_tasks`, `search_memories`, `dispatch_quest`, `save_memory`).
+   Expect `Content-Type: text/event-stream` and an `event: message` payload containing tools such as `query_events`, `search_events`, `query_snapshots`, `query_related_events`, `event_volume`, `get_review_context`, `list_helloman_tasks`, and `search_memories`.
 
 5. **Verify session reconnect behavior**:
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
 import threading
 import uuid
@@ -352,6 +354,21 @@ class Database:
 
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if not self._schema_migration_applied(13):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS bootstrap_credentials (
+                        name TEXT PRIMARY KEY,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        credential_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )""")
+                    self._insert_schema_migration(13, "one_time_bootstrap_credentials")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
                 if not self._schema_migration_applied(12):
                     self._conn.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS events_fts
                         USING fts5(summary, content='events', content_rowid='id', tokenize='trigram')""")
@@ -544,6 +561,62 @@ class Database:
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
+
+    def ensure_bootstrap_credentials(
+        self,
+        credentials: list[dict[str, Any]],
+        *,
+        active_names: set[str],
+    ) -> list[dict[str, str]]:
+        """Create persistent hash-only tokens for credentials missing configured secrets.
+
+        Raw tokens are returned only in the creation result so the caller can show them
+        once. Existing rows update their permission snapshot but never reveal the token.
+        """
+        by_name = {str(item["name"]): item for item in credentials}
+        now = _utc_now_iso()
+        generated: list[dict[str, str]] = []
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                missing_names = set(by_name)
+                for row in self._conn.execute("SELECT name FROM bootstrap_credentials").fetchall():
+                    if row["name"] not in active_names or row["name"] not in missing_names:
+                        self._conn.execute("DELETE FROM bootstrap_credentials WHERE name=?", (row["name"],))
+                for name, payload in by_name.items():
+                    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    row = self._conn.execute(
+                        "SELECT 1 FROM bootstrap_credentials WHERE name=?", (name,)
+                    ).fetchone()
+                    if row is not None:
+                        self._conn.execute(
+                            "UPDATE bootstrap_credentials SET credential_json=? WHERE name=?",
+                            (encoded, name),
+                        )
+                        continue
+                    token = secrets.token_urlsafe(32)
+                    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                    self._conn.execute(
+                        "INSERT INTO bootstrap_credentials(name,token_hash,credential_json,created_at) VALUES(?,?,?,?)",
+                        (name, token_hash, encoded, now),
+                    )
+                    generated.append({"name": name, "token": token})
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return generated
+
+    def authenticate_bootstrap_token(self, token: str) -> dict[str, Any] | None:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT token_hash,credential_json FROM bootstrap_credentials"
+            ).fetchall()
+        for row in rows:
+            if hmac.compare_digest(token_hash, row["token_hash"]):
+                return json.loads(row["credential_json"])
+        return None
 
     def get_active_admin_config(self) -> dict[str, Any] | None:
         with self._lock:

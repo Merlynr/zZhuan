@@ -40,14 +40,18 @@ def _authenticate_token(token: str, credentials: list[SourceCredential]) -> Prin
             matched = cred
     if matched is None:
         return None
+    return _principal_from_credential(matched)
+
+
+def _principal_from_credential(credential: SourceCredential) -> Principal:
     return Principal(
-        name=matched.name,
-        allowed_write_sources=frozenset(matched.allowed_write_sources),
-        allowed_read_sources=frozenset(matched.allowed_read_sources),
-        scopes=frozenset(matched.scopes),
-        allowed_privacy_levels=frozenset(matched.allowed_privacy_levels),
-        minimum_write_privacy_level=matched.minimum_write_privacy_level,
-        allowed_event_fields=frozenset(matched.allowed_event_fields),
+        name=credential.name,
+        allowed_write_sources=frozenset(credential.allowed_write_sources),
+        allowed_read_sources=frozenset(credential.allowed_read_sources),
+        scopes=frozenset(credential.scopes),
+        allowed_privacy_levels=frozenset(credential.allowed_privacy_levels),
+        minimum_write_privacy_level=credential.minimum_write_privacy_level,
+        allowed_event_fields=frozenset(credential.allowed_event_fields),
     )
 
 
@@ -72,6 +76,15 @@ def get_current_principal(
             detail="Empty Bearer token",
         )
     principal = _authenticate_token(token, settings.credentials)
+    if principal is None:
+        database = getattr(request.app.state, "db", None)
+        generated_credential = (
+            database.authenticate_bootstrap_token(token) if database is not None else None
+        )
+        if generated_credential is not None:
+            principal = _principal_from_credential(
+                SourceCredential.model_validate(generated_credential)
+            )
     if principal is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

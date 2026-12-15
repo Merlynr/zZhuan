@@ -35,7 +35,7 @@ class SourceCredential(BaseModel):
         if self.token:
             return self.token
         if self.token_env:
-            return os.environ.get(self.token_env)
+            return os.environ.get(self.token_env) or None
         return None
 
 

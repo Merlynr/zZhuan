@@ -28,7 +28,7 @@ from zzhuan.ai import (
 )
 from zzhuan.auth import Principal, get_current_principal, require_scope
 from zzhuan.backup import BackupError, backup_sqlite, prune_expired_data
-from zzhuan.config import DataRule, ForwardRule, Settings, load_settings
+from zzhuan.config import DataRule, ForwardRule, Settings, SourceCredential, load_settings
 from zzhuan.db import (
     Database,
     DeliveryConflictError,
@@ -82,6 +82,57 @@ def _runtime_config_payload(settings: Settings) -> dict[str, Any]:
         "max_event_hops": settings.max_event_hops,
         "prune_interval_seconds": settings.prune_interval_seconds,
     }
+
+
+def _bootstrap_credentials(settings: Settings, db: Database) -> None:
+    """Ensure the first deployment has one app token and one admin token."""
+    has_app = any(
+        ("events:write" in credential.scopes or "*" in credential.scopes)
+        and "admin:manage" not in credential.scopes
+        for credential in settings.credentials
+    )
+    if not has_app:
+        settings.credentials.append(SourceCredential(
+            name="bootstrap-app",
+            allowed_write_sources=["app"],
+            allowed_read_sources=["app"],
+            scopes=["events:write", "events:read"],
+        ))
+    has_admin = any("admin:manage" in credential.scopes or "*" in credential.scopes
+                    for credential in settings.credentials)
+    if not has_admin:
+        settings.credentials.append(SourceCredential(
+            name="bootstrap-admin",
+            allowed_write_sources=[],
+            allowed_read_sources=["*"],
+            scopes=["admin:manage", "events:read"],
+        ))
+
+    missing = [credential for credential in settings.credentials if credential.resolved_token() is None]
+    generated = db.ensure_bootstrap_credentials(
+        [credential.model_dump(exclude={"token", "token_env"}) for credential in missing],
+        active_names={credential.name for credential in settings.credentials},
+    )
+    if not generated:
+        return
+
+    generated_names = {item["name"] for item in generated}
+    writers = [credential.name for credential in settings.credentials
+               if credential.name in generated_names
+               and "events:write" in credential.scopes and "admin:manage" not in credential.scopes]
+    logger.warning("First-deployment tokens follow. Save them now; they will not be shown again.")
+    for item in generated:
+        credential = next(c for c in settings.credentials if c.name == item["name"])
+        if "admin:manage" in credential.scopes:
+            label = "ADMIN_TOKEN"
+        elif "events:write" in credential.scopes and len(writers) == 1:
+            label = "APP_TOKEN"
+        elif "events:write" in credential.scopes:
+            safe_name = credential.name.upper().replace("-", "_")
+            label = f"APP_TOKEN_{safe_name}"
+        else:
+            label = f"TOKEN_{credential.name.upper().replace('-', '_')}"
+        logger.warning("%s=%s", label, item["token"])
 
 
 def _apply_runtime_config(settings: Settings, values: dict[str, Any]) -> None:
@@ -540,6 +591,7 @@ def create_app(
         active_admin_config = db.get_active_admin_config()
         if active_admin_config is not None:
             _apply_runtime_config(resolved_settings, active_admin_config["settings"])
+        _bootstrap_credentials(resolved_settings, db)
         app.state.settings = resolved_settings
         app.state.db = db
         if getattr(app.state, "ai_gateway", None) is ai_gateway:
