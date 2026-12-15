@@ -110,9 +110,10 @@ port_is_busy() {
 }
 
 host_port="${ZZHUAN_HOST_PORT:-$(read_env_value ZZHUAN_HOST_PORT)}"
+running_id="$(dc ps -q zzhuan 2>/dev/null || true)"
 if [[ -z "$host_port" ]]; then
   host_port=8000
-  if port_is_busy "$host_port"; then
+  if port_is_busy "$host_port" && [[ -z "$running_id" ]]; then
     host_port=""
     for candidate in {18000..18099}; do
       if ! port_is_busy "$candidate"; then
@@ -133,7 +134,6 @@ host_port="$host_port_num"
 
 if port_is_busy "$host_port"; then
   # A listener from this Compose service is fine on repeat runs.
-  running_id="$(dc ps -q zzhuan 2>/dev/null || true)"
   if [[ -z "$running_id" ]]; then
     fail "主机端口 $host_port 已被其他进程占用。请修改 .env 中的 ZZHUAN_HOST_PORT 后重试。"
   fi
@@ -141,11 +141,10 @@ fi
 
 dc config -q || fail "Compose 配置校验失败；请检查 config.local.toml、.env 和 docker-compose.yml。"
 
-existing_id="$(dc ps -q zzhuan 2>/dev/null || true)"
-if [[ "$DO_BACKUP" == true && -n "$existing_id" ]]; then
-  if [[ "$(docker inspect --format '{{.State.Running}}' "$existing_id" 2>/dev/null || true)" == "true" ]]; then
+if [[ "$DO_BACKUP" == true && -n "$running_id" ]]; then
+  if [[ "$(docker inspect --format '{{.State.Running}}' "$running_id" 2>/dev/null || true)" == "true" ]]; then
     printf '检测到运行中的实例，正在执行升级前 SQLite 在线备份……\n'
-    dc exec -T zzhuan sh -lc 'mkdir -p /data/backups && if [ -f /data/zzhuan.db ]; then python -m zzhuan.backup backup /data/zzhuan.db /data/backups; fi' \
+    dc exec -T zzhuan sh -c 'PY=/app/.venv/bin/python; [ -x "$PY" ] || PY=python; mkdir -p /data/backups && if [ -f /data/zzhuan.db ]; then "$PY" -m zzhuan.backup backup /data/zzhuan.db /data/backups; fi' \
       || fail "升级前数据库备份失败（如确认跳过可加 --no-backup）。"
   fi
 fi
