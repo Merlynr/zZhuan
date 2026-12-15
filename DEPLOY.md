@@ -103,7 +103,39 @@ docker compose up -d --build
 
 ## 4. Cloudflare Tunnel Setup & `/mcp` Verification
 
-### 4.1 Tunnel Ingress
+### 4.1 Dedicated Docker Tunnel (Recommended for This Deployment)
+
+To keep zZhuan separate from other services' Cloudflare connectors, create a new **remotely managed** tunnel in Cloudflare Zero Trust. Choose the Docker connector instructions to obtain its tunnel token. Do not stop or modify existing `cloudflared` containers.
+
+On the VPS, store the token in the ignored `.env` file without putting it in shell history:
+
+```bash
+sed -i '/^CLOUDFLARE_TUNNEL_TOKEN=/d' .env
+read -rsp 'Paste the new Cloudflare Tunnel token: ' CF_TUNNEL_TOKEN; printf '\n'
+printf '\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$CF_TUNNEL_TOKEN" >> .env
+unset CF_TUNNEL_TOKEN
+chmod 600 .env
+```
+
+Start the dedicated connector using the additional Compose file:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.cloudflare.yml up -d cloudflared
+```
+
+In the new tunnel's **Public Hostnames** settings, add the hostname you want (for example `hub.example.com`) and set the service to **HTTP** `http://zzhuan:8000`. Both services are attached to the same Compose network, so this route does not depend on the host port and does not require opening port 8000 to the internet. The tunnel starts only after the zZhuan health check passes.
+
+Check the connector and app:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.cloudflare.yml ps
+docker logs --tail=50 zzhuan-cloudflared
+curl -i https://hub.example.com/health
+```
+
+Replace `hub.example.com` with your hostname. The existing host-based configuration below remains an alternative if you choose not to run a dedicated connector container.
+
+### 4.2 Host-based Tunnel Ingress
 
 In `/etc/cloudflared/config.yml` (or Cloudflare Zero Trust Dashboard), route your public hostname to the local loopback port:
 
@@ -119,7 +151,7 @@ ingress:
 
 Restart `cloudflared` and ensure DNS routes `hub.example.com` to the tunnel. Do not add Cloudflare Access login pages in front of `/mcp` or `/v1/*` if headless MCP/API clients authenticate via `Authorization: Bearer <token>` (or configure Service Tokens if using Access).
 
-### 4.2 Verify Auth, Streamable HTTP, SSE, and Reconnect over Tunnel
+### 4.3 Verify Auth, Streamable HTTP, SSE, and Reconnect over Tunnel
 
 Set your public URL and an MCP-enabled Bearer token (`events:read`, and `mcp:write` if testing write tools):
 
