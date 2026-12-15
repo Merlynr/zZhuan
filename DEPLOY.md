@@ -15,9 +15,17 @@ Concise operator guide for running the `zzhuan` Personal Information Hub on a si
 
 ---
 
-## 2. Prepare `.env` and `config.local.toml` (Outside Git)
+## 2. One-command Deployment
 
-Both `.env` and `config.local.toml` are listed in `.gitignore` and must stay outside version control.
+On first deployment, `deploy.sh` creates `config.local.toml` from the example and an empty `.env` if missing, then validates Compose, builds the image, starts the service, and waits for its health check. It preserves existing files and never overwrites user configuration.
+
+```bash
+./deploy.sh
+```
+
+The script selects an available local host port if the default port is occupied and records it as `ZZHUAN_HOST_PORT` in `.env`. The default bind address remains `127.0.0.1`; use Cloudflare Tunnel for remote access. If the script creates the files, inspect and customize them before enabling any live source or delivery target.
+
+Both `.env` and `config.local.toml` are listed in `.gitignore` and must stay outside version control. You can prepare them manually instead:
 
 1. **Create `config.local.toml`** from `config.example.toml`:
 
@@ -57,7 +65,7 @@ Both `.env` and `config.local.toml` are listed in `.gitignore` and must stay out
 
 ---
 
-## 3. Build and Start the Service
+## 3. Manual Build and Start
 
 ```bash
 docker compose up -d --build
@@ -76,6 +84,8 @@ On the first start, generated `APP_TOKEN` / `ADMIN_TOKEN` values appear in the `
 ```bash
 docker compose logs --no-color zzhuan
 ```
+
+When using `deploy.sh`, it prints these generated values once and creates `.bootstrap-tokens-shown`; later script runs will not reprint them. If credentials already have non-empty configured tokens, the script leaves those tokens in place and does not display them.
 
 The public `/health` endpoint only returns `{"ok":true}`. Use an admin-scoped token for detailed status:
 
