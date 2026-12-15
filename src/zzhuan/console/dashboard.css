@@ -118,10 +118,22 @@ main{padding:22px var(--pad) 40px;max-width:1800px;margin:auto}
 .empty{display:grid;min-height:150px;place-items:center;color:var(--muted)}
 dialog{width:min(510px,95vw);max-height:85dvh}
 dialog::backdrop{background:#020716ac;backdrop-filter:blur(6px)}
-#detailBody{display:grid;gap:15px;margin:16px 0 6px}
+#detailBody{display:grid;grid-template-columns:minmax(0,1fr);gap:15px;margin:16px 0 6px}
 #detailBody pre{max-height:46vh;overflow:auto}
-#detailBody .source{white-space:normal}
-#detailBody .source span{white-space:normal}
+#detailBody:has(.setup-option){gap:10px}
+.setup-option{display:grid;grid-template-columns:38px minmax(0,1fr) 18px;gap:13px;align-items:center;
+  width:100%;padding:15px;text-align:left;border-radius:11px;font-size:15px;font-weight:600;line-height:1.5}
+.setup-option .tile{width:38px;height:38px;border-radius:10px}
+.setup-option small{display:block;color:var(--muted);font-size:12px;font-weight:400;margin-top:3px;overflow-wrap:anywhere}
+.setup-arrow{color:var(--muted);transition:transform .15s}
+.setup-option:is(:hover,:focus-visible){background:var(--accent);border-color:var(--primary)}
+.setup-option:is(:hover,:focus-visible) .setup-arrow{color:var(--primary);transform:translateX(2px)}
+#cfgVisual .card-h{scroll-margin-top:18px}
+#cfgVisual .card-h:focus{outline:2px solid var(--primary);outline-offset:4px;border-radius:4px}
+@media(max-width:480px){
+  dialog{padding:15px}
+  .setup-option{padding:12px 10px;gap:9px;font-size:14px}
+}
 .toast{max-width:90vw;overflow-wrap:anywhere}
 #authGate{min-height:100dvh;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at 32% 50%,#0b3368,transparent 56%),#070e1c;isolation:isolate}
 .gate-art{width:min(53vw,810px);height:min(80vh,720px)}

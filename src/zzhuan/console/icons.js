@@ -26,7 +26,7 @@ const icons={
 };
 function icon(key){
   if(key==='brand')return '<svg viewBox="0 0 40 40"><path fill="#45ceff" d="M2 13 10 4H38L21 21H10l9-8z"/><path fill="#3388ff" d="M38 27 30 36H2l17-17h11l-8 8z"/><path fill="#9aecff" d="m10 21 9-8h11l-9 8z"/></svg>';
-  return `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="${icons[key]}"/></svg>`;
+  return `<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="${icons[key]}"/></svg>`;
 }
 function tile(name,tone){return `<i class="tile" style="--tone:${tone}">${icon(name)}</i>`;}
 document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=icon(el.dataset.icon));

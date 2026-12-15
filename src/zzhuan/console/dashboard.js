@@ -198,19 +198,22 @@ function sourceEvents(key){
 function openSetup(){
   $('detailTitle').textContent='接入数据源';
   $('detailBody').replaceChildren();
-  for(const [id,title,desc,img] of [
-    ['connEditorBox','连接已有服务','配置股票行情、人生 Online 或 Nowledge Mem','db'],
-    ['inboundWhEditorBox','接入 Webhook','配置签名、来源和入站规则','hook'],
-    ['extMcpEditorBox','连接 MCP 服务','配置外部工具和读写权限','cpu']
+  for(const [id,title,desc,img,tone] of [
+    ['connEditorBox','连接已有服务','配置股票行情、人生 Online 或 Nowledge Mem','db','#62b4ff'],
+    ['inboundWhEditorBox','接入 Webhook','接收外部事件，设置来源与签名校验','hook','#36d6b2'],
+    ['extMcpEditorBox','连接 MCP 服务','添加外部工具，管理读写权限','cpu','#ac90ff']
   ]){
     const b=document.createElement('button');
-    b.className='source';
-    b.innerHTML=tile(img,'#62b4ff')+'<span>'+title+'<small>'+desc+'</small></span>'+icon('arrow');
+    b.className='setup-option';
+    b.innerHTML=tile(img,tone)+'<span>'+title+'<small>'+desc+'</small></span><i class="setup-arrow">'+icon('arrow')+'</i>';
     b.onclick=()=>{
       if(!STATE.config){toast('配置尚未载入，请在规则与配置中读取当前版本',true);switchTab('rules');return;}
       switchTab('rules');
       if($('cfgVisual').classList.contains('hidden'))toggleConfigMode();
-      $(id).previousElementSibling.scrollIntoView({block:'start'});
+      const heading=$(id).previousElementSibling;
+      heading.tabIndex=-1;
+      heading.focus({preventScroll:true});
+      heading.scrollIntoView({block:'start'});
     };
     $('detailBody').append(b);
   }
