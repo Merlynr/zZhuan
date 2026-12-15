@@ -370,7 +370,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card2)
 
 <script>
 const $ = id => document.getElementById(id);
-let STATE = { overview: null, health: null, config: null, liveTimer: null };
+let STATE = { overview: null, health: null, config: null, liveTimer: null, autoTimer: null, activeTab: 'overview', refreshBusy: false };
 
 function toast(msg, isErr=false) {
   const el = $('toast');
@@ -387,9 +387,11 @@ function toggleTheme() {
 }
 
 function switchTab(tab) {
+  STATE.activeTab = tab;
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
   $('tab-' + tab).classList.remove('hidden');
   document.querySelectorAll('#mainNav .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  refreshActiveTab();
 }
 document.querySelectorAll('#mainNav .tab-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
@@ -423,6 +425,7 @@ async function loginFromGate() {
 
 function lockApp() {
   if (STATE.liveTimer) { clearInterval(STATE.liveTimer); STATE.liveTimer = null; }
+  if (STATE.autoTimer) { clearInterval(STATE.autoTimer); STATE.autoTimer = null; }
   $('token').value = '';
   $('gateToken').value = '';
   $('gateErr').textContent = '';
@@ -444,6 +447,7 @@ async function connect() {
     renderGatewayStatic();
     renderCreds();
     await Promise.allSettled([loadConfig(), loadJobs(), loadOps(), loadMcpAudit(), loadVolume(), loadEvents(), loadDeliveries()]);
+    if (!STATE.autoTimer) STATE.autoTimer = setInterval(refreshActiveTab, 5000);
     toast('已连接并同步中台状态');
     return true;
   } catch (e) {
@@ -1075,6 +1079,30 @@ const CMDS = [
   ['立即在线备份 SQLite', () => runBackup()],
   ['切换 明/暗 主题', () => toggleTheme()],
 ];
+async function refreshActiveTab() {
+  if (STATE.refreshBusy || document.visibilityState !== 'visible') return;
+  if ($('appShell').classList.contains('hidden') || !$('token').value.trim()) return;
+  STATE.refreshBusy = true;
+  try {
+    if (STATE.activeTab === 'overview') {
+      const [hRes, oRes] = await Promise.allSettled([api('/v1/admin/health'), api('/v1/admin/overview'), loadVolume()]);
+      if (hRes.status === 'fulfilled') STATE.health = hRes.value;
+      if (oRes.status === 'fulfilled') STATE.overview = oRes.value;
+      if (hRes.status === 'fulfilled' || oRes.status === 'fulfilled') renderOverview();
+    } else if (STATE.activeTab === 'events') {
+      await loadEvents();
+    } else if (STATE.activeTab === 'delivery') {
+      await Promise.allSettled([loadJobs(), loadOps(), loadDeliveries()]);
+    } else if (STATE.activeTab === 'gateway') {
+      await Promise.allSettled([loadAiUsage(), loadMcpAudit()]);
+    }
+  } finally {
+    STATE.refreshBusy = false;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshActiveTab();
+});
 function openCmd() { $('cmdModal').classList.remove('hidden'); $('cmdInput').value=''; filterCmds(); $('cmdInput').focus(); }
 function closeCmd() { $('cmdModal').classList.add('hidden'); }
 function filterCmds() {
