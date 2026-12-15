@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from zzhuan.adapters import HellomanAdapter, StockWebAdapter
 from zzhuan.admin_ui import ADMIN_HTML
@@ -167,6 +167,11 @@ class AdminExternalMcpConfig(BaseModel):
     allowed_tools: list[str] = Field(default_factory=list)
     read_tools: list[str] | None = None
     write_tools: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_tool_scopes(self) -> AdminExternalMcpConfig:
+        ExternalMcpServer.model_validate(self.model_dump())
+        return self
 
 
 class AdminRuntimeConfig(BaseModel):

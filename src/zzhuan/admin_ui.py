@@ -734,7 +734,8 @@ function renderVisualConfig() {
         <button class="btn-err" onclick="STATE.config.external_mcp_servers.splice(${i},1);renderVisualConfig();syncJsonFromVisual()">删除</button>
       </div>
       <div class="row" style="margin-bottom:.35rem">
-        <input value="${esc((x.allowed_tools||[]).join(','))}" onchange="STATE.config.external_mcp_servers[${i}].allowed_tools=csv(this.value);syncJsonFromVisual()" placeholder="allowed_tools (逗号)" style="flex:1">
+        <input value="${esc((x.allowed_tools||[]).join(','))}" onchange="const tools=csv(this.value);STATE.config.external_mcp_servers[${i}].allowed_tools=tools;if(Array.isArray(STATE.config.external_mcp_servers[${i}].read_tools)){const kept=STATE.config.external_mcp_servers[${i}].read_tools.filter(t=>tools.includes(t));STATE.config.external_mcp_servers[${i}].read_tools=kept.length?kept:null;}syncJsonFromVisual()" placeholder="allowed_tools (逗号)" style="flex:1">
+        <input value="${esc((x.read_tools||[]).join(','))}" onchange="const r=csv(this.value);STATE.config.external_mcp_servers[${i}].read_tools=r.length?r:null;syncJsonFromVisual()" placeholder="read_tools (逗号, 留空自动)" style="flex:1">
         <input value="${esc((x.write_tools||[]).join(','))}" onchange="STATE.config.external_mcp_servers[${i}].write_tools=csv(this.value);syncJsonFromVisual()" placeholder="write_tools (逗号)" style="flex:1">
       </div>
       <div class="row">
