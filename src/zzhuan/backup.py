@@ -225,26 +225,31 @@ def prune_expired_data(
     now_dt = _normalize_utc_datetime(now)
     cutoff_dt = now_dt - timedelta(days=retention_days)
     cutoff_ts = int(cutoff_dt.timestamp())
+    now_iso = now_dt.isoformat()
 
     conn = sqlite3.connect(str(path), isolation_level=None, timeout=30.0)
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
+        event_columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+        expiry_column_exists = "expires_at" in event_columns
+        event_expiry_clause = "expires_at IS NOT NULL AND expires_at <= ?" if expiry_column_exists else "occurred_ts < ?"
+        event_expiry_param: str | int = now_iso if expiry_column_exists else cutoff_ts
         conn.execute("BEGIN IMMEDIATE" if not dry_run else "BEGIN")
         try:
             events_count = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM events WHERE occurred_ts < ?",
-                    (cutoff_ts,),
+                    f"SELECT COUNT(*) FROM events WHERE {event_expiry_clause}",
+                    (event_expiry_param,),
                 ).fetchone()[0]
             )
             deliveries_count = int(
                 conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) FROM deliveries
-                    WHERE event_id IN (SELECT id FROM events WHERE occurred_ts < ?)
+                    WHERE event_id IN (SELECT id FROM events WHERE {event_expiry_clause})
                     """,
-                    (cutoff_ts,),
+                    (event_expiry_param,),
                 ).fetchone()[0]
             )
 
@@ -274,8 +279,8 @@ def prune_expired_data(
             if not dry_run:
                 if events_count:
                     conn.execute(
-                        "DELETE FROM events WHERE occurred_ts < ?",
-                        (cutoff_ts,),
+                        f"DELETE FROM events WHERE {event_expiry_clause}",
+                        (event_expiry_param,),
                     )
                 if expired_ai_ids:
                     _delete_by_keys(conn, "ai_usage_logs", "id", expired_ai_ids)

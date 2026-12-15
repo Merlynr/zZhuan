@@ -98,7 +98,8 @@ def _govern_payload(
         if rule.retention_class:
             data["retention_class"] = rule.retention_class
         if rule.privacy_level:
-            data["privacy_level"] = rule.privacy_level
+            if PRIVACY_RANK[rule.privacy_level] > PRIVACY_RANK[data["privacy_level"]]:
+                data["privacy_level"] = rule.privacy_level
         if rule.cooldown_seconds:
             # Same source event remains idempotent at storage. Cooldown is available
             # to scheduled/derived triggers once a rule has an explicit fingerprint.
@@ -274,7 +275,11 @@ async def _scheduled_loop(app: FastAPI, db: Database, settings: Settings) -> Non
                     await _process_due_deliveries(db, app.state.telegram_sender_factory(),
                                                   app.state.webhook_sender_factory())
                 elif action == "emit_event":
-                    event = EventIn.model_validate(job["payload"]["event"])
+                    event_data = dict(job["payload"]["event"])
+                    event_data["source_event_id"] = (
+                        f"{event_data['source_event_id']}:{job['next_run_at']}"
+                    )[:256]
+                    event = EventIn.model_validate(event_data)
                     governed = _govern_payload(event, settings, db)
                     if governed is not None:
                         rules = settings.match_forward_rules(governed.source, governed.event_type, governed.level)

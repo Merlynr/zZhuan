@@ -138,6 +138,7 @@ def test_fourth_app_homelab_ups_expansion_via_settings_only(tmp_path: Path) -> N
                 token="tg-ops-token",
                 chat_id="-100777",
                 topic_id=12,
+                allowed_fields=["id", "source", "event_type", "level", "summary", "detail.url"],
             ),
         ],
     )
@@ -424,6 +425,7 @@ def test_access_logging_admin_backup_retention_prune_and_restore_across_restart(
                     "occurred_at": expired_dt.isoformat(),
                     "summary": "Expired stock-web alert",
                     "level": "error",
+                    "retention_class": "archive",
                 },
             )
             assert r_old.status_code == 201
@@ -587,8 +589,8 @@ def test_access_logging_admin_backup_retention_prune_and_restore_across_restart(
             assert dry_body["dry_run"] is True
             assert dry_body["retention_days"] == 90
             assert dry_body["deleted"] == {
-                "events": 1,
-                "deliveries": 1,
+                "events": 0,
+                "deliveries": 0,
                 "ai_usage_logs": 1,
                 "idempotent_operations": 2,
             }
@@ -605,19 +607,21 @@ def test_access_logging_admin_backup_retention_prune_and_restore_across_restart(
             assert prune_body["dry_run"] is False
             assert prune_body["retention_days"] == 90
             assert prune_body["deleted"] == {
-                "events": 1,
-                "deliveries": 1,
+                "events": 0,
+                "deliveries": 0,
                 "ai_usage_logs": 1,
                 "idempotent_operations": 2,
             }
 
-            # Expired event/delivery deleted; recent preserved
+            # Archive retention protects old events from the global 90-day setting.
             events_after_prune = client1.get(
                 "/v1/events", headers=_auth_headers("token-ops-admin")
             ).json()
-            assert events_after_prune["total"] == 1
-            assert events_after_prune["items"][0]["source_event_id"] == "sw-recent-1"
-            assert client1.get("/v1/deliveries", headers=_auth_headers("token-ops-admin")).json()["total"] == 1
+            assert events_after_prune["total"] == 2
+            assert {item["source_event_id"] for item in events_after_prune["items"]} == {
+                "sw-recent-1", "sw-expired-1"
+            }
+            assert client1.get("/v1/deliveries", headers=_auth_headers("token-ops-admin")).json()["total"] == 2
 
             # Expired terminal ops deleted; recent succeeded & expired pending_verification preserved
             ops_after_prune = client1.get(

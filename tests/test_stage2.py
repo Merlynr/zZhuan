@@ -349,6 +349,7 @@ def test_helloman_context_sync_and_android_room_tasks(tmp_path: Path) -> None:
         states = [item["event"]["detail"]["state"] for item in t_body["items"]]
         assert states == ["done", "undone", "cancelled"]
 
+
         # 3. Offline replay idempotency with original source_event_id
         replay_res = client.post(
             "/v1/sync/helloman/tasks",
@@ -369,6 +370,34 @@ def test_helloman_context_sync_and_android_room_tasks(tmp_path: Path) -> None:
             json=conflict_payload,
         )
         assert conflict_res.status_code == 409
+
+
+def test_helloman_quest_state_updates_are_distinct_versioned_events(tmp_path: Path) -> None:
+    settings = _make_stage2_settings(tmp_path / "hub.db")
+    snapshots = [
+        {"id": "q-42", "title": "Review", "status": "in_progress", "updated_at": "2026-12-15T08:00:00Z"},
+        {"id": "q-42", "title": "Review", "status": "in_progress", "updated_at": "2026-12-15T08:00:00Z"},
+        {"id": "q-42", "title": "Review", "status": "done", "updated_at": "2026-12-15T09:00:00Z"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/context"
+        return httpx.Response(200, json={"quests": [snapshots.pop(0)]})
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with TestClient(create_app(settings, http_client=async_client)) as client:
+        headers = {"Authorization": "Bearer token-helloman"}
+        first = client.post("/v1/sync/helloman/run", headers=headers)
+        replay = client.post("/v1/sync/helloman/run", headers=headers)
+        changed = client.post("/v1/sync/helloman/run", headers=headers)
+        assert first.status_code == replay.status_code == changed.status_code == 200
+        assert first.json()["created"] == 1
+        assert replay.json()["created"] == 0
+        assert changed.json()["created"] == 1
+        events = client.get("/v1/events?source=helloman", headers=headers).json()["items"]
+        quest_events = [event for event in events if event["event_type"] == "helloman.quest"]
+        assert len(quest_events) == 2
+        assert {event["detail"]["status"] for event in quest_events} == {"in_progress", "done"}
 
 
 def test_multi_bot_telegram_and_https_webhook_delivery(tmp_path: Path) -> None:

@@ -24,6 +24,8 @@ class TelegramTarget(BaseModel):
     chat_id: str | int
     topic_id: int | None = None
     message_thread_id: int | None = None
+    max_privacy_level: Literal["public", "internal", "personal", "sensitive", "secret"] = "personal"
+    allowed_fields: list[str] = Field(default_factory=lambda: list(_DEFAULT_OUTBOUND_FIELDS))
 
     def resolved_token(self) -> str | None:
         if self.token:
@@ -44,6 +46,34 @@ class WebhookTarget(BaseModel):
     name: str
     url: str
     headers: dict[str, str] = Field(default_factory=dict)
+    max_privacy_level: Literal["public", "internal", "personal", "sensitive", "secret"] = "personal"
+    allowed_fields: list[str] = Field(default_factory=lambda: list(_DEFAULT_OUTBOUND_FIELDS))
+
+
+_PRIVACY_RANK = {"public": 0, "internal": 1, "personal": 2, "sensitive": 3, "secret": 4}
+_DEFAULT_OUTBOUND_FIELDS = ["id", "source", "source_event_id", "event_type", "occurred_at", "level", "summary"]
+
+
+def _event_payload_for_target(event: EventOut, target: TelegramTarget | WebhookTarget) -> dict[str, Any] | None:
+    """Return a target-allowlisted event payload, or None when privacy is too high.
+
+    Dotted paths allow narrow detail selection, such as ``detail.ticker``. The
+    default sends summary and routing metadata only.
+    """
+    if _PRIVACY_RANK.get(event.privacy_level, 99) > _PRIVACY_RANK[target.max_privacy_level]:
+        return None
+    raw = event.model_dump(mode="json")
+    allowed = set(target.allowed_fields)
+    if "*" in allowed:
+        return raw
+    result: dict[str, Any] = {}
+    for field in allowed:
+        if "." not in field and field in raw:
+            result[field] = raw[field]
+    detail_fields = {field.removeprefix("detail.") for field in allowed if field.startswith("detail.")}
+    if detail_fields:
+        result["detail"] = {key: value for key, value in event.detail.items() if key in detail_fields}
+    return result
 
 
 class RetryPolicy(BaseModel):
@@ -277,12 +307,17 @@ class TelegramSender:
         event: EventOut,
         *,
         detail_url: str | None = None,
+        allowed_fields: list[str] | None = None,
         max_length: int = 4096,
     ) -> str:
         """Format a concise notification summary with an optional detail link."""
-        header = f"[{event.level.upper()}] {event.source} · {event.event_type}"
-        link = detail_url or _extract_detail_link(event.detail)
-        parts = [header, event.summary]
+        allowed = set(allowed_fields or ["*"])
+        all_fields = "*" in allowed
+        header = (f"[{event.level.upper()}] {event.source} · {event.event_type}"
+                  if all_fields or {"level", "source", "event_type"} <= allowed else "Notification")
+        include_detail = all_fields or "detail" in allowed or any(x.startswith("detail.") for x in allowed)
+        link = (detail_url or _extract_detail_link(event.detail)) if include_detail else None
+        parts = [header, event.summary if all_fields or "summary" in allowed else "A notification was received."]
         if link:
             parts.append(f"Detail: {link}")
         text = "\n".join(parts)
@@ -312,10 +347,14 @@ class TelegramSender:
                 last_error=f"Missing bot token for Telegram target: {target_name}",
             )
 
+        if _event_payload_for_target(event, target) is None:
+            return DeliveryOutcome(status="failed", attempts=1,
+                                   last_error=f"Event privacy level exceeds Telegram target '{target_name}' policy")
+
         url = f"{self.api_base_url}/bot{token}/sendMessage"
         payload: dict[str, Any] = {
             "chat_id": target.chat_id,
-            "text": self.format_message(event, detail_url=detail_url),
+            "text": self.format_message(event, detail_url=detail_url, allowed_fields=target.allowed_fields),
             "disable_web_page_preview": True,
         }
         thread_id = target.resolved_thread_id()
@@ -391,13 +430,18 @@ class WebhookSender:
                 last_error=f"Webhook URL must use HTTPS: {target.url}",
             )
 
+        event_payload = _event_payload_for_target(event, target)
+        if event_payload is None:
+            return DeliveryOutcome(status="failed", attempts=1,
+                                   last_error=f"Event privacy level exceeds webhook target '{target_name}' policy")
+
         headers = {
             **target.headers,
             "X-ZZhuan-Delivery-Id": delivery_key,
         }
         payload = {
             "delivery_key": delivery_key,
-            "event": event.model_dump(mode="json"),
+            "event": event_payload,
         }
 
         async def _attempt() -> tuple[int, str | None]:

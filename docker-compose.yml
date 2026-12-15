@@ -14,6 +14,7 @@ services:
       ZZHUAN_TIMEZONE: Asia/Shanghai
       ZZHUAN_CONFIG_PATH: /app/config.toml
       ZZHUAN_DB_PATH: /data/zzhuan.db
+      ZZHUAN_BACKUP_DIR: /data/backups
     volumes:
       - zzhuan_data:/data
       - ./config.local.toml:/app/config.toml:ro

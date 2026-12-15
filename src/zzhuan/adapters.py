@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import hashlib
+import json
 from typing import Any, AsyncIterator
 
 import httpx
@@ -279,7 +281,10 @@ class HellomanAdapter:
                 qid = quest.get("id") or quest.get("quest_id")
                 if qid is None or str(qid).strip() == "":
                     continue
-                event_id = f"quest:{str(qid).strip()}"
+                version = quest.get("updated_at") or quest.get("created_at") or "unversioned"
+                canonical = json.dumps(quest, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+                event_id = f"quest:{str(qid).strip()}:{str(version).strip()}:{fingerprint}"
                 if event_id in seen_ids:
                     continue
                 seen_ids.add(event_id)

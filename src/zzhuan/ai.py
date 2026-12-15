@@ -81,6 +81,8 @@ class ModelAliasConfig(BaseModel):
     allowed_apps: list[str] = Field(default_factory=list)
     allowed_sources: list[str] = Field(default_factory=list)
     allowed_fields: list[str] = Field(default_factory=lambda: list(DEFAULT_ALLOWED_FIELDS))
+    # Memory bodies are more sensitive than event summaries. Only metadata is sent by default.
+    allowed_memory_fields: list[str] = Field(default_factory=lambda: ["memory_id", "title", "labels", "updated_at"])
     max_concurrency: int = Field(default=4, ge=1)
     max_requests_per_app: int | None = Field(default=None, ge=0)
 

@@ -632,6 +632,7 @@ def _build_outbound_context(
     structured: Mapping[str, Any],
     sanitized_events: Sequence[dict[str, Any]],
     effective_sources: Sequence[str],
+    allowed_memory_fields: Sequence[str] = ("memory_id", "title", "labels", "updated_at"),
 ) -> dict[str, Any]:
     allow_all = "*" in effective_sources
     allowed_set = set(effective_sources)
@@ -648,6 +649,11 @@ def _build_outbound_context(
         c for c in raw_cursors if allow_all or c.get("source") in allowed_set
     ]
 
+    memory_fields = set(allowed_memory_fields)
+    sanitized_memories = [
+        {key: value for key, value in mem.items() if key in memory_fields}
+        for mem in structured.get("memories", [])
+    ]
     return {
         "timezone": structured.get("timezone"),
         "date_from": structured.get("date_from"),
@@ -657,16 +663,7 @@ def _build_outbound_context(
         "event_counts_by_source": filtered_by_source,
         "sync_cursors": filtered_cursors,
         "events": list(sanitized_events),
-        "memories": [
-            {
-                "memory_id": mem.get("memory_id"),
-                "title": mem.get("title"),
-                "content": mem.get("content"),
-                "labels": mem.get("labels", []),
-                "updated_at": mem.get("updated_at"),
-            }
-            for mem in structured.get("memories", [])
-        ],
+        "memories": sanitized_memories,
     }
 
 
@@ -777,10 +774,16 @@ async def generate_review_report(
             "filtered_out_event_count": len(raw_events) - len(sanitized_events),
         }
 
+        alias_configs = getattr(ai_gateway, "_aliases", {})
+        alias_config = alias_configs.get(model_alias) if isinstance(alias_configs, Mapping) else None
+        allowed_memory_fields = getattr(alias_config, "allowed_memory_fields", ["memory_id", "title", "labels", "updated_at"])
+        outbound_policy["allowed_memory_fields"] = list(allowed_memory_fields)
+
         outbound_context = _build_outbound_context(
             structured,
             sanitized_events,
             effective_sources,
+            allowed_memory_fields,
         )
         payload = {
             "model": model_alias,
