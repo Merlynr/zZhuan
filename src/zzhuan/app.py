@@ -336,9 +336,16 @@ def _bootstrap_credentials(settings: Settings, db: Database) -> None:
     if not has_admin:
         settings.credentials.append(SourceCredential(
             name="bootstrap-admin",
-            allowed_write_sources=[],
+            allowed_write_sources=["*"],
             allowed_read_sources=["*"],
-            scopes=["admin:manage", "events:read"],
+            scopes=[
+                "admin:manage",
+                "events:read",
+                "events:write",
+                "deliveries:read",
+                "deliveries:write",
+                "ai:use",
+            ],
         ))
 
     missing = [credential for credential in settings.credentials if credential.resolved_token() is None]
