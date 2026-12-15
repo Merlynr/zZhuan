@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, Request, status
 
+from zzhuan.admin_session import HEADER, session_credential
 from zzhuan.config import Settings, SourceCredential
 
 
@@ -80,6 +81,9 @@ def get_current_principal(
     settings: Settings = Depends(get_settings),
 ) -> Principal:
     auth_header = request.headers.get("Authorization", "")
+    if ("authorization" not in request.headers and HEADER in request.headers
+            and request.url.path.startswith("/v1/")):
+        return _principal_from_credential(session_credential(request))
     if not auth_header.startswith("Bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

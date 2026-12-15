@@ -17,7 +17,7 @@
     <input id="gateToken" type="password" autocomplete="off" placeholder="输入 Bearer Token" onkeydown="if(event.key==='Enter')loginFromGate()">
     <button id="gateBtn" class="btn-primary" onclick="loginFromGate()">验证并进入</button>
     <div id="gateErr" role="alert"></div>
-    <div class="row muted"><i data-icon="lock"></i> 令牌仅保留在当前页面的内存中</div>
+    <div class="row muted"><i data-icon="lock"></i> <span id="sessionHint">本浏览器保持登录 24 小时，锁定后立即退出</span></div>
   </div>
 </section>
 <div id="appShell" class="hidden">
@@ -38,9 +38,10 @@
     <div id="railFoot">
       <div class="row"><span id="connDot" class="dot"></span><span id="connText"></span></div>
       <div id="workers"></div>
+      <div id="sessionExpiry"></div>
     </div>
     <div class="account"><b id="avatar"></b><div><strong id="user"></strong><small>管理员</small></div>
-      <button class="icon" onclick="lockApp()" aria-label="锁定" title="锁定"><i data-icon="lock"></i></button>
+      <button class="icon" onclick="lockApp()" aria-label="锁定" title="锁定并结束本浏览器的登录会话"><i data-icon="lock"></i></button>
     </div>
   </aside>
   <div id="shade" onclick="closeRail()"></div>
@@ -48,7 +49,6 @@
     <header>
       <button class="icon menu" onclick="$('appShell').classList.toggle('expanded')" aria-label="导航"><i data-icon="menu"></i></button>
       <div class="crumb"><i data-icon="layers"></i>个人数据中台 <span>/</span> <b id="pageName">数据总览</b></div>
-      <input id="token" type="hidden">
       <button class="search" onclick="openCmd()" aria-label="搜索命令"><i data-icon="search"></i><span>搜索页面或命令</span><kbd>Ctrl K</kbd></button>
       <button class="icon" onclick="toggleTheme()" title="切换主题" aria-label="切换主题"><i data-icon="sun"></i></button>
       <button class="icon" onclick="switchTab('delivery')" title="待核查操作" aria-label="待核查操作"><i data-icon="bell"></i><span id="alarm" class="hidden"></span></button>
@@ -74,7 +74,7 @@
           <div class="panel-head">
             <h2><i data-icon="network"></i>数据流拓扑</h2>
             <div class="row">
-              <span class="legend"><em></em>已配置 <em></em>未配置</span>
+              <span class="legend"><em></em>近 24h 有事件 <em></em>已配置 <em></em>未配置</span>
               <button class="icon" id="expandMap" onclick="expandMap()" title="展开拓扑" aria-label="展开拓扑"><i data-icon="expand"></i></button>
             </div>
           </div>
@@ -84,6 +84,7 @@
             <button id="core" onclick="inspectNode('core')" aria-label="查看中台详情"><canvas id="globe"></canvas><strong>zZhuan</strong><span>DATA HUB</span></button>
             <div class="nodes" id="outNodes"></div>
           </div>
+          <div class="flow-note">箭头表示支持的数据方向，双向写入需授权。光点表示近 24 小时有可见事件，不代表实时传输。</div>
         </article>
         <div class="lower">
           <article class="card">

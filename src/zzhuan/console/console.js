@@ -15,17 +15,6 @@ function toggleTheme() {
   html.dataset.theme = html.dataset.theme === 'dark' ? 'light' : 'dark';
 }
 
-function authHeaders() {
-  return { Authorization: 'Bearer ' + $('token').value.trim(), 'Content-Type': 'application/json' };
-}
-
-async function api(path, opts={}) {
-  const r = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
-  const text = await r.text();
-  if (!r.ok) throw new Error(r.status + ' ' + text);
-  return text ? JSON.parse(text) : null;
-}
-
 async function runSync(src) {
   try { const d = await api('/v1/sync/' + src + '/run', { method: 'POST' }); toast(src + ' 同步完成'); $('opsResult').textContent = JSON.stringify(d, null, 2); connect(); }
   catch (e) { toast(e.message, true); }

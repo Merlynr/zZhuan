@@ -97,6 +97,12 @@ The public `/health` endpoint only returns `{"ok":true}`. Use an admin-scoped to
 curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8000/v1/admin/health
 ```
 
+### Admin browser sessions
+
+Open `/admin` over HTTPS. The console exchanges a valid admin Bearer token for a random, host-only Secure, HttpOnly, SameSite=Strict cookie. Its 24-hour lifetime starts at sign-in and does not slide. Locking the console revokes the session and signs out other tabs sharing it. Plain HTTP outside loopback retains page-only login. API clients still use Bearer authentication.
+
+Keep the original public Host and Origin when forwarding browser requests through a tunnel. Allow the X-ZZhuan-Session header and bypass edge caching for /admin and /v1/*. The SQLite migration adds admin_sessions. Retain the database across restarts and protect backups. Restoring a backup may restore previously revoked sessions until their original expiry. Clear admin_sessions after restoring an older backup.
+
 To update after pulling code or editing `config.local.toml` / `.env`:
 
 ```bash

@@ -86,12 +86,28 @@ function drawRoutes() {
     const dx=vertical?0:(cx-x)*.55,dy=vertical?(cy-y)*.55:0;
     const path=input ? `M${x} ${y} C${x+dx} ${y+dy} ${cx-dx} ${cy-dy} ${cx} ${cy}`
       : `M${cx} ${cy} C${cx-dx} ${cy-dy} ${x+dx} ${y+dy} ${x} ${y}`;
-    const off=node.classList.contains('off'), color=off?'#607593':'#389dff';
+    const off=node.classList.contains('off'), active=node.classList.contains('active-flow');
+    const color=off?'#607593':active?'#38ccba':'#489dfa';
+    const curve=document.createElementNS('http://www.w3.org/2000/svg','path');
+    curve.setAttribute('d',path);
+    const length=curve.getTotalLength();
+    function arrow(reverse){
+      // Place arrows near the node so the central sphere never hides them.
+      const fraction=vertical ? .12 : .19;
+      const d=length*(input?fraction:1-fraction);
+      const p=curve.getPointAtLength(d);
+      const q=curve.getPointAtLength(d+1);
+      const angle=Math.atan2(q.y-p.y,q.x-p.x)*180/Math.PI;
+      const both=node.dataset.direction==='both';
+      return `<path transform="translate(${p.x},${p.y}) rotate(${angle}) translate(${both?(reverse?-6:6):0},0) rotate(${reverse?180:0})"
+        d="M-4 -4L1 0 -4 4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`;
+    }
     return `<g fill="none" stroke="${color}">
       <path d="${path}" opacity=".11" stroke-width="6"/>
       <path d="${path}" opacity=".8" stroke-dasharray="${off?'4 6':'none'}" stroke-width="1.4"/>
       <circle cx="${x}" cy="${y}" r="3" fill="${color}"/>
-      ${off||still?'':`<g><circle r="11" fill="url(#glow)" stroke="none"/><circle r="2.6" fill="white"/>
+      ${off?'':arrow(false)+(node.dataset.direction==='both'?arrow(true):'')}
+      ${!active||still?'':`<g><circle r="11" fill="url(#glow)" stroke="none"/><circle r="2.6" fill="white"/>
         <animateMotion dur="${2.7+i*.16}s" begin="-${i*.89+1}s" path="${path}" repeatCount="indefinite"/></g>`}
     </g>`;
   });

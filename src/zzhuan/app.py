@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from zzhuan.adapters import HellomanAdapter, NowledgeMemAdapter, StockWebAdapter
+from zzhuan import admin_session
 from zzhuan.admin_ui import ADMIN_HTML
 from zzhuan.ai import (
     AiGateway,
@@ -1311,6 +1312,8 @@ def create_app(
             response = await call_next(request)
             status_code = response.status_code
             response.headers["X-Request-Id"] = request_id
+            if request.url.path == "/admin" or admin_session.HEADER in request.headers:
+                response.headers["Cache-Control"] = "no-store"
             return response
         finally:
             latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
@@ -1486,6 +1489,26 @@ def create_app(
     ) -> dict[str, Any]:
         del principal
         return db.list_external_mcp_audit(limit=limit, offset=offset)
+
+    @app.post("/v1/admin/session")
+    def login_admin(
+        request: Request, response: Response,
+        principal: Principal = Depends(require_scope("admin:manage")),
+    ) -> dict:
+        # Existing sessions must never renew their own absolute expiry.
+        auth = request.headers.get("authorization", "")
+        if not auth.startswith("Bearer "):
+            raise HTTPException(401, "Bearer token required")
+        return admin_session.start_session(request, response, principal.name, auth[7:].strip())
+
+    @app.get("/v1/admin/session")
+    def restore_admin(request: Request) -> dict:
+        admin_session.session_credential(request, restore=True)
+        return request.state.session_info
+
+    @app.delete("/v1/admin/session", status_code=204)
+    def logout_admin(request: Request, response: Response) -> None:
+        admin_session.end_session(request, response)
 
     @app.get("/admin", response_class=HTMLResponse)
     def admin_console() -> str:

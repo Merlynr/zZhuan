@@ -15,7 +15,7 @@ ADMIN_HTML = (
     .replace(
         "<!-- scripts -->",
         "\n".join(_asset(name) for name in (
-            "console.js", "icons.js", "globe.js", "dashboard.js", "trends.js"
+            "console.js", "icons.js", "globe.js", "topology.js", "dashboard.js", "trends.js", "session.js"
         )),
     )
 )

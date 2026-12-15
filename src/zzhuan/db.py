@@ -543,6 +543,14 @@ class Database:
                         updated_at TEXT NOT NULL
                     )""")
                     self._insert_schema_migration(14, "admin_secrets")
+                if not self._schema_migration_applied(15):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS admin_sessions (
+                        session_hash TEXT PRIMARY KEY,
+                        principal TEXT NOT NULL,
+                        binding TEXT NOT NULL,
+                        expires_at INTEGER NOT NULL
+                    )""")
+                    self._insert_schema_migration(15, "admin_sessions")
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -624,6 +632,35 @@ class Database:
             if hmac.compare_digest(token_hash, row["token_hash"]):
                 return json.loads(row["credential_json"])
         return None
+
+    def bootstrap_hash(self, name: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token_hash FROM bootstrap_credentials WHERE name=?", (name,)
+            ).fetchone()
+        return row["token_hash"] if row else None
+
+    def save_admin_session(
+        self, session_hash: str, principal: str, binding: str, expires_at: int, now: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM admin_sessions WHERE expires_at<=?", (now,))
+            self._conn.execute(
+                "INSERT INTO admin_sessions(session_hash,principal,binding,expires_at) VALUES(?,?,?,?)",
+                (session_hash, principal, binding, expires_at),
+            )
+
+    def admin_session(self, session_hash: str, now: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT principal,binding,expires_at FROM admin_sessions WHERE session_hash=? AND expires_at>?",
+                (session_hash, now),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def revoke_admin_session(self, session_hash: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM admin_sessions WHERE session_hash=?", (session_hash,))
 
     def get_active_admin_config(self) -> dict[str, Any] | None:
         with self._lock:

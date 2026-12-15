@@ -14,35 +14,6 @@ const styleOf = key=>Object.hasOwn(labels,key)?labels[key]:[key,'hook','#f5ad58'
 const number = n=>n.toLocaleString('zh-CN');
 let period=1, chartRequest=0, reading=0;
 
-async function loginFromGate(){
-  if($('gateBtn').disabled)return;
-  const token=$('gateToken').value.trim();
-  if(!token){$('gateErr').textContent='请输入管理员 Token';return;}
-  $('gateBtn').disabled=true;
-  $('gateBtn').textContent='正在验证…';
-  $('token').value=token;
-  $('gateErr').textContent='';
-  try{
-    await readStatus();
-    $('gateToken').value='';
-    $('authGate').classList.add('hidden');
-    $('appShell').classList.remove('hidden');
-    loadConfig();
-    loadDashboard();
-    STATE.autoTimer=setInterval(()=>refreshActiveTab(false),15000);
-  }catch(e){
-    $('token').value='';
-    $('gateErr').textContent=/^40[13]/.test(e.message)?'Token 无效或缺少 admin:manage 权限':'无法读取中台状态，请检查服务连接';
-  }finally{
-    $('gateBtn').disabled=false;
-    $('gateBtn').textContent='验证并进入';
-  }
-}
-function lockApp(){
-  $('token').value='';
-  $('appShell').classList.add('hidden');
-  location.reload();
-}
 function closeRail(){$('appShell').classList.remove('expanded');}
 function switchTab(tab){
   closeRail();
@@ -90,7 +61,7 @@ async function connect(){
   catch(e){toast('状态更新失败',true);}
 }
 async function refreshActiveTab(manual){
-  if(document.hidden || !$('token').value)return;
+  if(document.hidden || !signedIn())return;
   const tab=STATE.activeTab;
   if(!manual && !['overview','sources','delivery','gateway'].includes(tab))return;
   try{
@@ -136,25 +107,11 @@ function renderOverview(){
   $('navOpsBadge').textContent=n;
   for(const id of ['navOpsBadge','alarm'])$(id).classList.toggle('hidden',!n);
   renderSources();
-  const nodes={
-    ...Object.fromEntries([...sourceCatalog()].filter(([,v])=>v.config).map(([key,v])=>[key,v.config.configured])),
-    inbound:o.inbound_webhooks.length,targets:o.targets.telegram_bots.length+o.targets.webhook_targets.length,
-    ai:o.ai_models.length,mcp:o.external_mcp_servers.length
-  };
-  const signature=JSON.stringify(nodes);
-  if(STATE.topology===signature)return;
-  STATE.topology=signature;
-  function node(key){
-    const [name,image,tone]=labels[key];
-    return `<button class="node ${nodes[key]?'':'off'}" onclick="inspectNode('${key}')" title="${name} · ${nodes[key]?'已配置':'未配置'}">${tile(image,tone)}${name}<em></em></button>`;
-  }
-  $('inNodes').innerHTML=['stock-web','helloman','nowledge-mem',...(nodes.inbound?['inbound']:[])].map(node).join('');
-  $('outNodes').innerHTML=['targets','ai','mcp'].map(node).join('');
-  drawRoutes();
 }
 function renderSources(){
   const sources=sourceCatalog();
-  const entries=[...sources].filter(([,s])=>s.config?.configured||s.hooks||s.cursor||!s.config);
+  renderTopology(sources);
+  const entries=[...sources].filter(([key,s])=>s.config?.configured||s.hooks||s.cursor||!s.config||STATE.daySources?.has(key));
   $('kpiSources').textContent=number(entries.length);
   $('kpiSync').textContent='启用轮询 '+entries.filter(([,s])=>s.enabled).length+'　入站 '+STATE.overview.inbound_webhooks.length;
   $('domains').replaceChildren();
@@ -173,7 +130,10 @@ function renderSources(){
     const [name,img,tone]=styleOf(key);
     const b=document.createElement('button');
     b.className='source';
-    const state=({ok:'同步成功',error:'同步异常'})[s.cursor?.status]??s.cursor?.status??(s.hooks?'已配置入站':s.enabled?'已启用轮询':s.config?.configured?'轮询关闭':s.config?'未配置':'有可见事件');
+    const state=s.config&&!s.config.configured?'未配置':s.config&&!s.enabled?'轮询关闭':
+      s.config&&!STATE.overview.enable_background_workers?'后台暂停':
+      ({ok:'同步成功',error:'同步异常'})[s.cursor?.status]??s.cursor?.status??
+      (s.hooks?'已配置入站':s.enabled?'已启用轮询':'有可见事件');
     b.innerHTML=tile(img,tone)+'<span>'+esc(name)+'<small>'+esc(key)+'</small></span><span>'+esc(state)+'<small>上次成功　'+esc(s.cursor?.last_success_at?new Date(s.cursor.last_success_at).toLocaleString('zh-CN',{timeZone:STATE.health.timezone}):'—')+'</small></span><i>'+icon('arrow')+'</i>';
     b.onclick=()=>inspectNode(key,s);
     $('sourceList').append(b);
@@ -212,14 +172,15 @@ function inspectNode(key,source){
   const rows=s?[
     ['来源标识',key],
     ['近 24 小时可见事件',STATE.daySources?number(STATE.daySources.get(key)??0):'—'],
-    ['自动轮询',s.enabled?'已启用':s.config?'未启用':'不适用'],
+    ['自动轮询',!s.config?'不适用':!s.config.configured?'未配置':!s.enabled?'未启用':o.enable_background_workers?'已启用':'后台暂停'],
     ['上次同步成功',s.cursor?.last_success_at?new Date(s.cursor.last_success_at).toLocaleString('zh-CN',{timeZone:STATE.health.timezone}):'暂无记录'],
     ['同步状态',s.cursor?.status??'暂无记录']
   ]:{
     core:[['事件总量',number(STATE.health.events_total)],['中台时区',STATE.health.timezone],['后台任务',o.enable_background_workers?'已启用':'已关闭']],
     targets:[['Telegram 机器人',o.targets.telegram_bots.length],['Webhook 目标',o.targets.webhook_targets.length]],
-    ai:[['模型别名',o.ai_models.length]],mcp:[['外部服务',o.external_mcp_servers.length]],inbound:[['入站配置',o.inbound_webhooks.length]]
+    ai:[['模型别名',o.ai_models.length]],mcp:[['外部服务',o.external_mcp_servers.length],['范围','不含外部客户端访问中台的 /mcp 入口']],inbound:[['入站配置',o.inbound_webhooks.length]]
   }[key];
+  if(Object.hasOwn(flowDescriptions,key)&&(!s||s.config))rows.unshift(['数据方向',flowDescriptions[key]]);
   showDetail(key==='core'&&!s?'zZhuan · 中台状态':styleOf(key)[0],s??data[key],rows);
   if(s){
     detailAction('查看来源事件',()=>sourceEvents(key),true);
@@ -268,7 +229,7 @@ const CMDS=[
   ['立即在线备份 SQLite',runBackup],['切换主题',toggleTheme],['锁定',lockApp]
 ];
 document.addEventListener('keydown',e=>{
-  if(!$('token').value||$('detail').open)return;
+  if(!signedIn()||$('detail').open)return;
   if(e.key==='Escape'){
     closeCmd();closeRail();
     if(document.querySelector('.topology.full'))expandMap();

@@ -35,7 +35,7 @@ h2 i{color:var(--primary)}
 #mainNav button.active{color:var(--primary);background:linear-gradient(100deg,#1f79ff3b,#277bff16);box-shadow:inset 3px 0 #3e9cff;font-weight:600}
 #mainNav .active i{color:inherit}
 #railFoot{font-size:13px;margin:0 13px 22px}
-#workers{font-size:12px;color:var(--muted);margin:5px 0 0 14px}
+#workers,#sessionExpiry{font-size:12px;color:var(--muted);margin:5px 0 0 14px}
 .account{border-top:1px solid var(--border);display:flex;gap:11px;align-items:center;padding:20px 4px}
 .account div{flex:1;min-width:0}
 .account strong{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
@@ -92,7 +92,7 @@ main{padding:22px var(--pad) 40px;max-width:1800px;margin:auto}
 .node em,.node.off em{margin-left:auto;flex:none}
 .tile{width:33px;height:33px;border-radius:9px;flex:none;color:var(--tone);background:color-mix(in srgb,var(--tone) 13%,transparent)}
 .tile svg{width:20px;height:20px}
-#core{position:absolute;left:50%;top:50%;translate:-50% -50%;display:flex;align-items:center;justify-content:center;flex-direction:column;background:none;border:0;padding:0;height:100%;width:32%;color:white}
+#core{transition:none;position:absolute;left:50%;top:50%;translate:-50% -50%;display:flex;align-items:center;justify-content:center;flex-direction:column;background:none;border:0;padding:0;height:100%;width:32%;color:white}
 #core canvas{position:absolute;height:130%;width:150%;pointer-events:none}
 #core strong,#core span{z-index:1;text-shadow:0 0 15px #177bff,0 1px 3px #001746}
 #core strong{font:bold clamp(21px,2vw,33px) "Segoe UI",sans-serif;letter-spacing:-.02em}
@@ -185,7 +185,7 @@ input,select{max-width:100%}
  .node em{position:absolute;top:7px;right:7px;width:5px;height:5px}
  .node .tile{width:27px;height:27px}
  #core{height:53%;width:66%}
- #core canvas{height:146%}
+ #core canvas{height:116%}
  .legend{font-size:10px;gap:4px}
  #period button{padding:4px 7px;font-size:11px}
  #tab-events #evQuery{min-width:100%!important}
@@ -205,3 +205,42 @@ summary{cursor:pointer;color:var(--primary);margin-bottom:7px}
 @media(min-width:601px) and (max-width:830px){.node{gap:5px;padding:0 6px}.node .tile{width:26px}}
 @media(max-width:360px){.headline button i,.legend{display:none}.metrics i{opacity:.55}.metrics strong{font-size:21px}}
 @media(min-width:1800px){header{padding-inline: max(var(--pad),calc((100% - 1800px)/2 + var(--pad)))}}
+.flow-note{font-size:12px;color:var(--muted);margin-top:10px}
+.node span,.node small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;min-width:0}
+.node small{font-size:11px;font-weight:400;color:var(--muted);margin-top:2px}
+.legend em:nth-child(2),.node:not(.off):not(.active-flow) em{background:var(--primary);box-shadow:none}
+#map:has(#inNodes :nth-child(5)){height:clamp(304px,24vw,385px)}
+@media(min-width:601px){
+ .nodes{width:clamp(190px,22%,260px)}
+ .node{padding:0 12px;gap:9px}
+ #inNodes:has(:nth-child(5)){gap:9px}
+ .full #map{min-height:320px}
+}
+@media(min-width:601px) and (max-width:810px){
+ .nodes{width:155px}
+ .node{padding:0 7px;gap:6px}
+ .node small{font-size:10px}
+ .node .tile{width:24px}
+}
+@media(max-width:600px){
+ .topology .panel-head{flex-wrap:wrap;gap:3px}
+ .topology .panel-head>.row{flex:1;justify-content:end;flex-wrap:nowrap}
+ .topology .legend{white-space:nowrap}
+ .flow-note{font-size:11px}
+ .node{height:77px}
+ .node span{max-width:100%}
+ .node small{font-size:9px}
+ #map,#map:has(#inNodes :nth-child(5)){height:362px}
+ #inNodes:has(:nth-child(5)){grid-template-columns:repeat(5,minmax(0,1fr))}
+ #inNodes:has(:nth-child(4)) .node{height:78px}
+ .full .nodes{gap:4px}
+}
+@media(max-width:440px){
+ .topology .panel-head{position:relative;display:block}
+ .topology .panel-head>.row{justify-content:start}
+ .topology .legend{display:flex;margin:8px 0 4px;font-size:11px}
+ #expandMap{position:absolute;top:-5px;right:0}
+ #inNodes:has(:nth-child(5)) .node span{white-space:normal;text-align:center}
+ #inNodes:has(:nth-child(5)) small{white-space:normal;line-height:1.3}
+}
+@media(max-height:480px){.topology.full{overflow:auto}}
