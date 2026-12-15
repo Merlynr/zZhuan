@@ -116,6 +116,7 @@ class ExternalMcpServer(BaseModel):
 
     name: str
     url: str
+    token: str | None = None
     token_env: str | None = None
     allowed_tools: list[str] = Field(default_factory=list)
     read_tools: list[str] | None = None
@@ -130,6 +131,8 @@ class ExternalMcpServer(BaseModel):
         return self
 
     def resolved_token(self) -> str | None:
+        if self.token:
+            return self.token
         if self.token_env:
             return os.environ.get(self.token_env)
         return None

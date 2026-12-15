@@ -101,6 +101,7 @@ class AdminNowledgeConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     base_url: str = ""
+    token: str | None = None
     token_env: str | None = None
     default_space: str | None = None
     timeout_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
@@ -140,6 +141,7 @@ class AdminTelegramTargetConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     alias: str = Field(min_length=1, max_length=128)
+    token: str | None = None
     token_env: str | None = None
     chat_id: str | int
     topic_id: int | None = None
@@ -194,6 +196,7 @@ class AdminExternalMcpConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=128)
     url: str = Field(min_length=1, max_length=2048)
+    token: str | None = None
     token_env: str | None = None
     allowed_tools: list[str] = Field(default_factory=list)
     read_tools: list[str] | None = None
@@ -433,6 +436,10 @@ def _apply_runtime_config(
         settings.helloman.quest_path = parsed.helloman.quest_path.strip() or "/api/quests"
     if parsed.nowledge_mem is not None:
         settings.nowledge_mem.base_url = parsed.nowledge_mem.base_url.strip()
+        settings.nowledge_mem.token = (
+            (db.get_admin_secret("nowledge_mem:token") if db is not None else None)
+            or settings.nowledge_mem.token
+        )
         settings.nowledge_mem.token_env = parsed.nowledge_mem.token_env
         settings.nowledge_mem.default_space = parsed.nowledge_mem.default_space
         settings.nowledge_mem.timeout_seconds = parsed.nowledge_mem.timeout_seconds
@@ -471,7 +478,10 @@ def _apply_runtime_config(
         settings.telegram_bots = [
             TelegramTarget(
                 alias=item.alias,
-                token=existing_bots[item.alias].token if item.alias in existing_bots else None,
+                token=(
+                    (db.get_admin_secret(f"telegram_bot:{item.alias}") if db is not None else None)
+                    or (existing_bots[item.alias].token if item.alias in existing_bots else None)
+                ),
                 token_env=item.token_env,
                 chat_id=item.chat_id,
                 topic_id=item.topic_id,
@@ -531,10 +541,15 @@ def _apply_runtime_config(
             for item in parsed.ai_models
         ]
     if parsed.external_mcp_servers is not None:
+        existing_servers = {item.name: item for item in settings.external_mcp_servers}
         settings.external_mcp_servers = [
             ExternalMcpServer(
                 name=item.name,
                 url=item.url.strip(),
+                token=(
+                    (db.get_admin_secret(f"external_mcp:{item.name}") if db is not None else None)
+                    or (existing_servers[item.name].token if item.name in existing_servers else None)
+                ),
                 token_env=item.token_env,
                 allowed_tools=list(item.allowed_tools),
                 read_tools=list(item.read_tools) if item.read_tools is not None else None,
@@ -1076,9 +1091,13 @@ def create_app(
         override = getattr(app.state, "nowledge_adapter", None)
         if override is not None:
             return override
+        active_db = getattr(app.state, "db", None)
+        nowledge_token = resolved_settings.nowledge_mem.resolved_token()
+        if not nowledge_token and active_db is not None:
+            nowledge_token = active_db.get_admin_secret("nowledge_mem:token")
         client = getattr(app.state, "nowledge_client", None) or NowledgeMemClient(
             resolved_settings.nowledge_mem.base_url,
-            token=resolved_settings.nowledge_mem.resolved_token(),
+            token=nowledge_token,
             token_env=resolved_settings.nowledge_mem.token_env,
             default_space=resolved_settings.nowledge_mem.default_space,
             timeout_seconds=resolved_settings.nowledge_mem.timeout_seconds,
@@ -1099,8 +1118,15 @@ def create_app(
         override = getattr(app.state, "telegram_sender", None)
         if override is not None:
             return override
+        active_db = getattr(app.state, "db", None)
+        targets = [
+            bot.model_copy(update={"token": active_db.get_admin_secret(f"telegram_bot:{bot.alias}")})
+            if not bot.resolved_token() and active_db is not None and active_db.get_admin_secret(f"telegram_bot:{bot.alias}")
+            else bot
+            for bot in resolved_settings.telegram_bots
+        ]
         return TelegramSender(
-            resolved_settings.telegram_bots,
+            targets,
             client=app.state.http_client,
             retry_policy=resolved_settings.retry_policy,
             sleep_fn=app.state.sleep_fn,
@@ -1201,11 +1227,15 @@ def create_app(
         gateway = getattr(app.state, "ai_gateway", None)
         if gateway is not None:
             gateway._aliases = {cfg.alias: cfg for cfg in resolved_settings.ai_models}
+        active_db = getattr(app.state, "db", None)
         if nowledge_client is None:
+            nowledge_token = resolved_settings.nowledge_mem.resolved_token()
+            if not nowledge_token and active_db is not None:
+                nowledge_token = active_db.get_admin_secret("nowledge_mem:token")
             app.state.nowledge_client = (
                 NowledgeMemClient(
                     resolved_settings.nowledge_mem.base_url,
-                    token=resolved_settings.nowledge_mem.resolved_token(),
+                    token=nowledge_token,
                     token_env=resolved_settings.nowledge_mem.token_env,
                     default_space=resolved_settings.nowledge_mem.default_space,
                     timeout_seconds=resolved_settings.nowledge_mem.timeout_seconds,
@@ -1226,14 +1256,19 @@ def create_app(
                 if resolved_settings.helloman.base_url
                 else None
             )
-        active_db = getattr(app.state, "db", None)
+        mcp_servers = [
+            srv.model_copy(update={"token": active_db.get_admin_secret(f"external_mcp:{srv.name}")})
+            if not srv.resolved_token() and active_db is not None and active_db.get_admin_secret(f"external_mcp:{srv.name}")
+            else srv
+            for srv in resolved_settings.external_mcp_servers
+        ]
         app.state.external_mcp_proxy = (
             ExternalMcpProxy(
-                resolved_settings.external_mcp_servers,
+                mcp_servers,
                 client=http_client,
                 audit=active_db.record_external_mcp_audit if active_db is not None else None,
             )
-            if resolved_settings.external_mcp_servers
+            if mcp_servers
             else None
         )
 
@@ -1456,6 +1491,24 @@ def create_app(
     def admin_console() -> str:
         return ADMIN_HTML
 
+    def _admin_secret_status(db: Database) -> dict[str, Any]:
+        return {
+            "ai_model_secret_aliases": [m.alias for m in resolved_settings.ai_models if m.resolved_api_key()],
+            "nowledge_mem_has_token": bool(
+                resolved_settings.nowledge_mem.resolved_token() or db.get_admin_secret("nowledge_mem:token")
+            ),
+            "external_mcp_secret_names": [
+                srv.name
+                for srv in resolved_settings.external_mcp_servers
+                if srv.resolved_token() or db.get_admin_secret(f"external_mcp:{srv.name}")
+            ],
+            "telegram_bot_secret_aliases": [
+                bot.alias
+                for bot in resolved_settings.telegram_bots
+                if bot.resolved_token() or db.get_admin_secret(f"telegram_bot:{bot.alias}")
+            ],
+        }
+
     @app.get("/v1/admin/config")
     def get_admin_config(
         principal: Principal = Depends(require_scope("admin:manage")),
@@ -1467,7 +1520,7 @@ def create_app(
             "revision_id": active["revision_id"] if active else None,
             "settings": active["settings"] if active else _runtime_config_payload(resolved_settings),
             "history": db.list_admin_config_revisions(),
-            "ai_model_secret_aliases": [m.alias for m in resolved_settings.ai_models if m.resolved_api_key()],
+            **_admin_secret_status(db),
         }
 
     @app.put("/v1/admin/config")
@@ -1479,9 +1532,23 @@ def create_app(
         for item in body.ai_models or []:
             if item.api_key and item.api_key.strip():
                 db.set_admin_secret(f"ai_model:{item.alias}", item.api_key.strip())
+        if body.nowledge_mem is not None and body.nowledge_mem.token and body.nowledge_mem.token.strip():
+            db.set_admin_secret("nowledge_mem:token", body.nowledge_mem.token.strip())
+        for item in body.external_mcp_servers or []:
+            if item.token and item.token.strip():
+                db.set_admin_secret(f"external_mcp:{item.name}", item.token.strip())
+        for item in body.telegram_bots or []:
+            if item.token and item.token.strip():
+                db.set_admin_secret(f"telegram_bot:{item.alias}", item.token.strip())
         values = body.model_dump(mode="json")
         for item in values.get("ai_models") or []:
             item.pop("api_key", None)
+        if isinstance(values.get("nowledge_mem"), dict):
+            values["nowledge_mem"].pop("token", None)
+        for item in values.get("external_mcp_servers") or []:
+            item.pop("token", None)
+        for item in values.get("telegram_bots") or []:
+            item.pop("token", None)
         result = db.save_admin_config_revision(values, actor=principal.name, action="update")
         _apply_runtime_config(resolved_settings, values, db=db)
         _refresh_runtime_clients()
@@ -1489,7 +1556,7 @@ def create_app(
         return {
             **result,
             "history": db.list_admin_config_revisions(),
-            "ai_model_secret_aliases": [m.alias for m in resolved_settings.ai_models if m.resolved_api_key()],
+            **_admin_secret_status(db),
         }
 
     @app.get("/v1/admin/config/revisions/{revision_id}")
