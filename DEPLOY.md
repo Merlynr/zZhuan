@@ -47,6 +47,8 @@ Both `.env` and `config.local.toml` are listed in `.gitignore` and must stay out
    cat <<'EOF' > .env
    # Upstream integrations
    STOCK_WEB_TOKEN=replace-if-enabled
+   STOCK_WEB_CF_ACCESS_CLIENT_ID=replace-if-stock-web-is-access-protected
+   STOCK_WEB_CF_ACCESS_CLIENT_SECRET=replace-if-stock-web-is-access-protected
    HELLOMAN_TOKEN=replace-if-enabled
    NOWLEDGE_MEM_TOKEN=replace-if-enabled
 
@@ -219,17 +221,53 @@ export MCP_TOKEN="your-bearer-token"
 
 ---
 
-## 5. SQLite Backup, Pruning, and Restore (`python -m zzhuan.backup`)
+## 5. Connect stock-web
+
+The built-in adapter polls stock-web's `GET /api/monitor/state?pet=1&cursor=...`, normalizes alerts into `stock-web` events, and deduplicates them by `uid`. The first poll backfills existing alerts without forwarding them. Later alerts are eligible for configured forward rules.
+
+If stock-web is protected by Cloudflare Access, create a dedicated Service Token for zZhuan and add it to the existing stock-web Access application's Service Auth policy. Keep the token secret on the zZhuan host; do not reuse another application's token. The adapter sends Access credentials using `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers. The stock-web monitor endpoint itself does not validate the optional `Authorization: Bearer` header in its application code, so `STOCK_WEB_TOKEN` alone does not replace Cloudflare Access.
+
+Set the following values in `config.local.toml` (use the stock-web hostname configured in your Cloudflare account):
+
+```toml
+enable_background_workers = true
+
+[stock_web]
+enabled = true
+base_url = "https://stock-web.example.com"
+access_client_id_env = "STOCK_WEB_CF_ACCESS_CLIENT_ID"
+access_client_secret_env = "STOCK_WEB_CF_ACCESS_CLIENT_SECRET"
+interval_seconds = 60.0
+```
+
+Store the Service Token credentials in `.env` using the variable names above. To verify Access from the VPS without printing stock data, run:
+
+```bash
+curl -fsS 'https://stock-web.example.com/api/monitor/state?pet=1' \
+  -H "CF-Access-Client-Id: $STOCK_WEB_CF_ACCESS_CLIENT_ID" \
+  -H "CF-Access-Client-Secret: $STOCK_WEB_CF_ACCESS_CLIENT_SECRET" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print("keys:", ",".join(sorted(d)), "alerts:", len(d.get("alerts", [])))'
+```
+
+After saving the configuration, restart zZhuan so it starts the poller with the new settings:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.cloudflare.yml up -d --force-recreate zzhuan
+```
+
+Check `docker compose logs --tail=100 zzhuan` for `stock-web-sync` errors and `/v1/admin/health` for sync status. Add forward rules only after confirming the initial backfill and deciding which stock fields may be shared.
+
+## 6. SQLite Backup, Pruning, and Restore (`python -m zzhuan.backup`)
 
 The container persists SQLite at `/data/zzhuan.db` (WAL mode). Always use `zzhuan.backup` rather than copying `.db` files directly while the service is running.
 
-### 5.1 Integrity Check
+### 6.1 Integrity Check
 
 ```bash
 docker compose exec zzhuan python -m zzhuan.backup verify /data/zzhuan.db
 ```
 
-### 5.2 Online Atomic Backup
+### 6.2 Online Atomic Backup
 
 Creates a WAL-safe backup via `sqlite3.Connection.backup()`, verifies integrity, and writes a timestamped file (`zzhuan-YYYYMMDDTHHMMSSZ.db`) when given a directory:
 
@@ -246,7 +284,7 @@ Example host cron entry (daily at 03:15):
 15 3 * * * cd /path/to/zZhuan && docker compose exec -T zzhuan python -m zzhuan.backup backup /data/zzhuan.db /data/backups >> /var/log/zzhuan-backup.log 2>&1
 ```
 
-### 5.3 Retention Pruning
+### 6.3 Retention Pruning
 
 Deletes expired `events` (cascading to `deliveries`), `ai_usage_logs`, and terminal `idempotent_operations` (`succeeded`/`failed`, preserving `pending_verification`) older than `--retention-days` (defaults to `ZZHUAN_RETENTION_DAYS` or `30`).
 
@@ -257,7 +295,7 @@ docker compose exec zzhuan python -m zzhuan.backup prune /data/zzhuan.db --reten
 docker compose exec zzhuan python -m zzhuan.backup prune /data/zzhuan.db --retention-days 30
 ```
 
-### 5.4 Restore from Backup
+### 6.4 Restore from Backup
 
 Stop the running `zzhuan` container before restoring so no active writer holds `/data/zzhuan.db`:
 

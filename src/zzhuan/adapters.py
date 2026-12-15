@@ -85,6 +85,8 @@ class StockWebAdapter:
         *,
         source: str = "stock-web",
         token: str | None = None,
+        access_client_id: str | None = None,
+        access_client_secret: str | None = None,
         client: httpx.AsyncClient | None = None,
         timeout: float = 15.0,
         max_pages: int = 50,
@@ -92,14 +94,20 @@ class StockWebAdapter:
         self.base_url = base_url.rstrip("/")
         self.source = source
         self.token = token
+        self.access_client_id = access_client_id
+        self.access_client_secret = access_client_secret
         self.client = client
         self.timeout = timeout
         self.max_pages = max_pages
 
     def _headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
         if self.token:
-            return {"Authorization": f"Bearer {self.token}"}
-        return {}
+            headers["Authorization"] = f"Bearer {self.token}"
+        if self.access_client_id and self.access_client_secret:
+            headers["CF-Access-Client-Id"] = self.access_client_id
+            headers["CF-Access-Client-Secret"] = self.access_client_secret
+        return headers
 
     async def poll(self, cursor: str | None = None) -> StockSyncResult:
         """Poll monitor state pages, deduplicate by uid, and track history gaps.

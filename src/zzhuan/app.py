@@ -549,6 +549,8 @@ def create_app(
         return StockWebAdapter(
             resolved_settings.stock_web.base_url,
             token=resolved_settings.stock_web.resolved_token(),
+            access_client_id=resolved_settings.stock_web.resolved_access_client_id(),
+            access_client_secret=resolved_settings.stock_web.resolved_access_client_secret(),
             client=app.state.http_client,
         )
 

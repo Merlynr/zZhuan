@@ -66,6 +66,8 @@ class UpstreamSyncConfig(BaseModel):
     base_url: str = ""
     token: str | None = None
     token_env: str | None = None
+    access_client_id_env: str | None = None
+    access_client_secret_env: str | None = None
     interval_seconds: float = Field(default=60.0, gt=0.0)
     quest_path: str = "/api/quests"
 
@@ -75,6 +77,12 @@ class UpstreamSyncConfig(BaseModel):
         if self.token_env:
             return os.environ.get(self.token_env)
         return None
+
+    def resolved_access_client_id(self) -> str | None:
+        return os.environ.get(self.access_client_id_env) if self.access_client_id_env else None
+
+    def resolved_access_client_secret(self) -> str | None:
+        return os.environ.get(self.access_client_secret_env) if self.access_client_secret_env else None
 
 
 class NowledgeMemConfig(BaseModel):

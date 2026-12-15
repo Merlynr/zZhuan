@@ -16,6 +16,8 @@ backoff_factor = 2.0
 enabled = false
 base_url = "https://stock-web.example.invalid"
 token_env = "STOCK_WEB_TOKEN"
+access_client_id_env = "STOCK_WEB_CF_ACCESS_CLIENT_ID"
+access_client_secret_env = "STOCK_WEB_CF_ACCESS_CLIENT_SECRET"
 interval_seconds = 60.0
 
 [helloman]
