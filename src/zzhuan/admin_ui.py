@@ -554,15 +554,18 @@ async function loadVolume() {
     const items = d.buckets || d.items || [];
     if (!items.length) { $('volumeBox').textContent = '暂无统计数据'; return; }
     const max = Math.max(...items.map(i => i.count || 0), 1);
-    const w = Math.max(items.length * 38, 420);
+    const w = Math.max(items.length * 44, 420);
     const bars = items.map((b, i) => {
       const h = Math.round(((b.count || 0) / max) * 95);
-      const x = i * 38 + 8, y = 110 - h;
-      const lbl = String(b.bucket || b.label || '').slice(-5);
-      return `<g><rect x="${x}" y="${y}" width="24" height="${h}" rx="4" fill="var(--primary)" opacity=".85"/>
-        <text x="${x+12}" y="128" text-anchor="middle" font-size="11" fill="var(--muted)" font-family="monospace">${esc(lbl)}</text></g>`;
+      const x = i * 44 + 10, y = 110 - h;
+      const raw = String(b.bucket || b.label || '');
+      const day = raw.length >= 10 ? raw.slice(5, 10) : raw;
+      const hm = raw.length >= 16 ? raw.slice(11, 16) : '';
+      return `<g><title>${esc(raw)} · ${esc(b.source || 'all')}: ${b.count || 0}</title><rect x="${x}" y="${y}" width="24" height="${h}" rx="4" fill="var(--primary)" opacity=".85"/>
+        <text x="${x+12}" y="125" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="monospace">${esc(day)}</text>
+        <text x="${x+12}" y="137" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="monospace">${esc(hm)}</text></g>`;
     }).join('');
-    $('volumeBox').innerHTML = `<svg viewBox="0 0 ${w} 135" style="width:100%;min-width:420px;height:135px">${bars}</svg>`;
+    $('volumeBox').innerHTML = `<svg viewBox="0 0 ${w} 145" style="width:100%;min-width:420px;height:145px">${bars}</svg>`;
   } catch (e) {
     $('volumeBox').textContent = '无法加载流量图: ' + e.message;
   }
