@@ -49,10 +49,14 @@ main{flex:1;width:100%;max-width:1360px;margin:0 auto;padding:1rem;display:flex;
 .g4{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
 .g3{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
 .g2{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
-.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:.95rem;min-width:0}
-.card-h{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.7rem;flex-wrap:wrap}
-.card-title{font:600 13px var(--mono);margin:0}
-.kpi-val{font:700 24px var(--mono);margin:.25rem 0}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1rem;min-width:0;
+  box-shadow:0 4px 20px color-mix(in srgb,#000 18%,transparent);transition:border-color .15s}
+.card:hover{border-color:color-mix(in srgb,var(--border) 60%,var(--primary))}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.75rem;flex-wrap:wrap}
+.card-title{font:600 13px var(--mono);margin:0;letter-spacing:.02em}
+.kpi-val{font:700 26px var(--mono);margin:.25rem 0;letter-spacing:-.02em}
+.field{display:flex;flex-direction:column;gap:3px;min-width:0}
+.field>span{font:10px var(--mono);color:var(--muted);letter-spacing:.03em}
 .row{display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
 input,select,textarea{background:var(--card2);color:var(--fg);border:1px solid var(--border);
   border-radius:7px;padding:.42rem .6rem;font:12px var(--sans);min-width:0}
@@ -370,7 +374,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card2)
 
 <script>
 const $ = id => document.getElementById(id);
-let STATE = { overview: null, health: null, config: null, liveTimer: null, autoTimer: null, activeTab: 'overview', refreshBusy: false };
+let STATE = { overview: null, health: null, config: null, aiSecretAliases: [], aiApiKeys: {}, liveTimer: null, autoTimer: null, activeTab: 'overview', refreshBusy: false };
 
 function toast(msg, isErr=false) {
   const el = $('toast');
@@ -561,7 +565,8 @@ async function loadVolume() {
       const raw = String(b.bucket || b.label || '');
       const day = raw.length >= 10 ? raw.slice(5, 10) : raw;
       const hm = raw.length >= 16 ? raw.slice(11, 16) : '';
-      return `<g><title>${esc(raw)} · ${esc(b.source || 'all')}: ${b.count || 0}</title><rect x="${x}" y="${y}" width="24" height="${h}" rx="4" fill="var(--primary)" opacity=".85"/>
+      return `<g><title>${esc(raw)} · ${esc(b.source || 'all')}: ${b.count || 0}</title><rect x="${x}" y="${y}" width="24" height="${h}" rx="4" fill="var(--primary)" opacity=".88"/>
+        ${b.count ? `<text x="${x+12}" y="${Math.max(10, y-3)}" text-anchor="middle" font-size="9" fill="var(--fg)" font-family="monospace">${b.count}</text>` : ''}
         <text x="${x+12}" y="125" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="monospace">${esc(day)}</text>
         <text x="${x+12}" y="137" text-anchor="middle" font-size="10" fill="var(--muted)" font-family="monospace">${esc(hm)}</text></g>`;
     }).join('');
@@ -729,25 +734,38 @@ function renderVisualConfig() {
       </div>
     </div>`).join('') || '<div class="muted mono">暂无 Telegram Bot</div>';
 
-  $('modelsEditorBox').innerHTML = (s.ai_models || []).map((m, i) => `
+  $('modelsEditorBox').innerHTML = (s.ai_models || []).map((m, i) => {
+    const hasKey = (STATE.aiSecretAliases || []).includes(m.alias) || Boolean(STATE.aiApiKeys[m.alias]);
+    const privs = m.allowed_privacy_levels || (m.locality === 'local' ? ['public','internal','personal','sensitive'] : ['public','internal']);
+    return `
     <div class="list-item">
-      <div class="row" style="margin-bottom:.35rem">
-        <input value="${esc(m.alias)}" onchange="STATE.config.ai_models[${i}].alias=this.value;syncJsonFromVisual()" placeholder="alias" style="width:8rem">
-        <input value="${esc(m.model)}" onchange="STATE.config.ai_models[${i}].model=this.value;syncJsonFromVisual()" placeholder="model" style="width:8rem">
-        <select onchange="STATE.config.ai_models[${i}].locality=this.value;syncJsonFromVisual()">
-          <option ${m.locality==='local'?'selected':''}>local</option><option ${m.locality==='cloud'?'selected':''}>cloud</option>
-        </select>
-        <input type="number" min="1" value="${m.max_concurrency??4}" onchange="STATE.config.ai_models[${i}].max_concurrency=Number(this.value);syncJsonFromVisual()" placeholder="并发" style="width:4.5rem">
+      <div class="row" style="justify-content:space-between;margin-bottom:.45rem">
+        <div class="row">
+          <b class="mono">${esc(m.alias || 'new-model')}</b>
+          <span class="pill ${hasKey?'ok':'warn'}">${hasKey?'Key 已配置':'未配置 Key'}</span>
+        </div>
         <button class="btn-err" onclick="STATE.config.ai_models.splice(${i},1);renderVisualConfig();syncJsonFromVisual()">删除</button>
       </div>
-      <div class="row" style="margin-bottom:.35rem">
-        <input value="${esc(m.base_url)}" onchange="STATE.config.ai_models[${i}].base_url=this.value;syncJsonFromVisual()" placeholder="OpenAI 兼容 Base URL" style="flex:1">
-        <input value="${esc((m.allowed_sources||['*']).join(','))}" onchange="STATE.config.ai_models[${i}].allowed_sources=csv(this.value);syncJsonFromVisual()" placeholder="allowed_sources" style="width:9rem">
+      <div class="row" style="margin-bottom:.45rem">
+        <label class="field" style="width:8rem"><span>别名 (alias)</span><input value="${esc(m.alias)}" onchange="STATE.config.ai_models[${i}].alias=this.value;renderVisualConfig();syncJsonFromVisual()"></label>
+        <label class="field" style="width:9rem"><span>模型 ID (model)</span><input value="${esc(m.model)}" onchange="STATE.config.ai_models[${i}].model=this.value;syncJsonFromVisual()"></label>
+        <label class="field" style="width:5.5rem"><span>位置</span><select onchange="STATE.config.ai_models[${i}].locality=this.value;syncJsonFromVisual()">
+          <option ${m.locality==='local'?'selected':''}>local</option><option ${m.locality==='cloud'?'selected':''}>cloud</option>
+        </select></label>
+        <label class="field" style="width:4.5rem"><span>并发</span><input type="number" min="1" value="${m.max_concurrency??4}" onchange="STATE.config.ai_models[${i}].max_concurrency=Number(this.value);syncJsonFromVisual()"></label>
+        <label class="field" style="flex:1;min-width:10rem"><span>允许来源 (逗号, * 为全部)</span><input value="${esc((m.allowed_sources||['*']).join(','))}" onchange="STATE.config.ai_models[${i}].allowed_sources=csv(this.value);syncJsonFromVisual()"></label>
       </div>
-      <div class="row">
-        <input value="${esc(m.api_key_env||'')}" onchange="STATE.config.ai_models[${i}].api_key_env=this.value||null;syncJsonFromVisual()" placeholder="api_key_env (如 OPENAI_API_KEY)" style="flex:1">
+      <div class="row" style="margin-bottom:.45rem">
+        <label class="field" style="flex:2;min-width:14rem"><span>OpenAI 兼容 Base URL</span><input value="${esc(m.base_url)}" onchange="STATE.config.ai_models[${i}].base_url=this.value;syncJsonFromVisual()"></label>
+        <label class="field" style="flex:1;min-width:11rem"><span>API Key (直接填写, 留空保持不变)</span><input type="password" value="${esc(STATE.aiApiKeys[m.alias]||'')}" onchange="STATE.aiApiKeys[STATE.config.ai_models[${i}].alias]=this.value.trim();renderVisualConfig()" placeholder="${hasKey?'已保存，留空不修改':'sk-...'}"></label>
+        <label class="field" style="width:9.5rem"><span>或环境变量名</span><input value="${esc(m.api_key_env||'')}" onchange="STATE.config.ai_models[${i}].api_key_env=this.value||null;syncJsonFromVisual()" placeholder="OPENAI_API_KEY"></label>
       </div>
-    </div>`).join('') || '<div class="muted mono">暂无 AI 模型别名</div>';
+      <div class="row mono" style="font-size:.75rem;gap:.75rem">
+        <span class="muted">允许隐私等级:</span>
+        ${['public','internal','personal','sensitive'].map(lv => `<label class="row"><input type="checkbox" ${privs.includes(lv)?'checked':''} onchange="const cur=new Set(STATE.config.ai_models[${i}].allowed_privacy_levels||${JSON.stringify(privs)});this.checked?cur.add('${lv}'):cur.delete('${lv}');STATE.config.ai_models[${i}].allowed_privacy_levels=[...cur];syncJsonFromVisual()"> ${lv}</label>`).join('')}
+      </div>
+    </div>`;
+  }).join('') || '<div class="muted mono">暂无 AI 模型别名</div>';
 
   $('extMcpEditorBox').innerHTML = (s.external_mcp_servers || []).map((x, i) => `
     <div class="list-item">
@@ -845,11 +863,11 @@ function addTelegramBot() {
   renderVisualConfig(); syncJsonFromVisual();
 }
 function addAiModel() {
-  STATE.config.ai_models.push({ alias: 'model-' + (STATE.config.ai_models.length+1), base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b', api_key_env: 'LOCAL_LLM_API_KEY', locality: 'local', allowed_apps: ['*'], allowed_sources: ['*'], max_concurrency: 2 });
+  STATE.config.ai_models.push({ alias: 'model-' + (STATE.config.ai_models.length+1), base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', api_key_env: null, locality: 'cloud', allowed_privacy_levels: ['public','internal','personal'], allowed_apps: ['*'], allowed_sources: ['*'], max_concurrency: 4 });
   renderVisualConfig(); syncJsonFromVisual();
 }
 function addExtMcp() {
-  STATE.config.external_mcp_servers.push({ name: 'mcp-' + (STATE.config.external_mcp_servers.length+1), url: 'https://mcp.example.invalid/mcp', token_env: 'EXTERNAL_MCP_TOKEN', allowed_tools: ['search'], write_tools: [] });
+  STATE.config.external_mcp_servers.push({ name: 'nowledge-mem', url: 'https://nowmem.taiche.eu.org/mcp', token_env: 'NOWLEDGE_MEM_TOKEN', allowed_tools: ['memory_search','memory_neighbors','thread_fetch_messages','read_working_memory','explore_graph'], write_tools: [] });
   renderVisualConfig(); syncJsonFromVisual();
 }
 function addInboundWh() {
@@ -876,6 +894,7 @@ async function loadConfig() {
   try {
     const d = await api('/v1/admin/config');
     STATE.config = d.settings;
+    STATE.aiSecretAliases = d.ai_model_secret_aliases || [];
     $('runtimeConfig').value = JSON.stringify(d.settings, null, 2);
     renderVisualConfig();
     $('configHistory').textContent = JSON.stringify(d.history, null, 2);
@@ -893,7 +912,12 @@ async function saveConfig() {
   try {
     if ($('cfgJsonBox').classList.contains('hidden')) syncJsonFromVisual();
     const val = JSON.parse($('runtimeConfig').value);
+    for (const m of val.ai_models || []) {
+      const k = STATE.aiApiKeys[m.alias];
+      if (k) m.api_key = k;
+    }
     await api('/v1/admin/config', { method: 'PUT', body: JSON.stringify(val) });
+    STATE.aiApiKeys = {};
     await Promise.all([loadConfig(), connect()]); toast('配置已保存并热生效');
   } catch (e) { toast(e.message, true); }
 }
@@ -1065,8 +1089,13 @@ function renderCreds() {
     creds.map(c => `<tr><td><b>${esc(c.name)}</b></td><td>${esc(c.scopes.join(', '))}</td><td>${esc(c.allowed_write_sources.join(','))}</td><td>${esc(c.allowed_read_sources.join(','))}</td></tr>`).join('') + `</tbody></table>`;
 }
 async function loadWeeklyReport() {
-  try { $('weeklyBox').textContent = JSON.stringify(await api('/v1/reports/weekly'), null, 2); }
-  catch (e) { $('weeklyBox').textContent = e.message; }
+  try {
+    const d = await api('/v1/reports/weekly');
+    $('weeklyBox').textContent = (d.draft ? d.draft + '\n\n--- 元数据 ---\n' : '') + JSON.stringify({
+      date_from: d.date_from, date_to: d.date_to, data_as_of: d.data_as_of,
+      sources: d.sources, summary: d.summary, memories_status: d.memories_status
+    }, null, 2);
+  } catch (e) { $('weeklyBox').textContent = e.message; }
 }
 
 /* Command Palette */

@@ -43,10 +43,10 @@ push_min_importance = 0.7
 sync_unit_types = []
 
 [[external_mcp_servers]]
-name = "example-external-mcp"
-url = "https://mcp.example.invalid/mcp"
-token_env = "EXTERNAL_MCP_TOKEN"
-allowed_tools = ["search"]
+name = "nowledge-mem"
+url = "https://nowmem.taiche.eu.org/mcp"
+token_env = "NOWLEDGE_MEM_TOKEN"
+allowed_tools = ["memory_search", "memory_neighbors", "thread_fetch_messages", "read_working_memory", "explore_graph"]
 write_tools = []
 
 [[ai_models]]
@@ -54,10 +54,11 @@ alias = "brief-default"
 base_url = "https://llm.example.invalid/v1"
 model = "gpt-4o-mini"
 api_key_env = "OPENAI_API_KEY"
+allowed_privacy_levels = ["public", "internal", "personal"]
 timeout_seconds = 30.0
 max_output_tokens = 1200
-allowed_apps = ["sim-app"]
-allowed_sources = ["stock-web", "helloman"]
+allowed_apps = ["*"]
+allowed_sources = ["*"]
 allowed_fields = ["id", "source", "source_event_id", "event_type", "occurred_at", "summary", "level"]
 max_concurrency = 4
 max_requests_per_app = 100

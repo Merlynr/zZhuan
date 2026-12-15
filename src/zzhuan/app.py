@@ -166,8 +166,19 @@ class AdminAiModelConfig(BaseModel):
     alias: str = Field(min_length=1, max_length=128)
     base_url: str = Field(min_length=1, max_length=2048)
     model: str = Field(min_length=1, max_length=200)
+    api_key: str | None = None
     api_key_env: str | None = None
     locality: Literal["local", "cloud"] = "cloud"
+
+    @model_validator(mode="after")
+    def validate_api_key_env_name(self) -> AdminAiModelConfig:
+        if self.api_key_env and (
+            self.api_key_env.startswith(("sk-", "nmem_", "eyJ"))
+            or any(ch.isspace() for ch in self.api_key_env)
+            or len(self.api_key_env) > 64
+        ):
+            raise ValueError("api_key_env must be an environment variable name; paste raw keys into the api_key field instead")
+        return self
     allowed_privacy_levels: list[Literal["public", "internal", "personal", "sensitive", "secret"]] | None = None
     timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
     max_output_tokens: int | None = Field(default=None, ge=1)
@@ -393,7 +404,12 @@ def _bootstrap_credentials(settings: Settings, db: Database) -> None:
         logger.warning("%s=%s", label, item["token"])
 
 
-def _apply_runtime_config(settings: Settings, values: dict[str, Any]) -> None:
+def _apply_runtime_config(
+    settings: Settings,
+    values: dict[str, Any],
+    *,
+    db: Database | None = None,
+) -> None:
     parsed = AdminRuntimeConfig.model_validate(values)
     settings.forward_rules = parsed.forward_rules
     settings.data_rules = parsed.data_rules
@@ -490,7 +506,10 @@ def _apply_runtime_config(settings: Settings, values: dict[str, Any]) -> None:
                 model=item.model,
                 locality=item.locality,
                 allowed_privacy_levels=item.allowed_privacy_levels,
-                api_key=existing_models[item.alias].api_key if item.alias in existing_models else None,
+                api_key=(
+                    (existing_models[item.alias].api_key if item.alias in existing_models else None)
+                    or (db.get_admin_secret(f"ai_model:{item.alias}") if db is not None else None)
+                ),
                 api_key_env=item.api_key_env,
                 timeout_seconds=item.timeout_seconds,
                 max_output_tokens=item.max_output_tokens,
@@ -1105,7 +1124,7 @@ def create_app(
         active_admin_config = db.get_active_admin_config()
         if active_admin_config is not None:
             try:
-                _apply_runtime_config(resolved_settings, active_admin_config["settings"])
+                _apply_runtime_config(resolved_settings, active_admin_config["settings"], db=db)
                 _refresh_runtime_clients()
             except Exception as exc:
                 logger.warning("Ignoring invalid active admin config revision %s: %s",
@@ -1448,6 +1467,7 @@ def create_app(
             "revision_id": active["revision_id"] if active else None,
             "settings": active["settings"] if active else _runtime_config_payload(resolved_settings),
             "history": db.list_admin_config_revisions(),
+            "ai_model_secret_aliases": [m.alias for m in resolved_settings.ai_models if m.resolved_api_key()],
         }
 
     @app.put("/v1/admin/config")
@@ -1456,12 +1476,21 @@ def create_app(
         principal: Principal = Depends(require_scope("admin:manage")),
         db: Database = Depends(get_db),
     ) -> dict[str, Any]:
+        for item in body.ai_models or []:
+            if item.api_key and item.api_key.strip():
+                db.set_admin_secret(f"ai_model:{item.alias}", item.api_key.strip())
         values = body.model_dump(mode="json")
+        for item in values.get("ai_models") or []:
+            item.pop("api_key", None)
         result = db.save_admin_config_revision(values, actor=principal.name, action="update")
-        _apply_runtime_config(resolved_settings, values)
+        _apply_runtime_config(resolved_settings, values, db=db)
         _refresh_runtime_clients()
         app.state.settings = resolved_settings
-        return {**result, "history": db.list_admin_config_revisions()}
+        return {
+            **result,
+            "history": db.list_admin_config_revisions(),
+            "ai_model_secret_aliases": [m.alias for m in resolved_settings.ai_models if m.resolved_api_key()],
+        }
 
     @app.get("/v1/admin/config/revisions/{revision_id}")
     def get_admin_config_revision(
@@ -1492,7 +1521,7 @@ def create_app(
         result = db.save_admin_config_revision(
             restored, actor=principal.name, action="rollback", based_on_revision=revision_id
         )
-        _apply_runtime_config(resolved_settings, restored)
+        _apply_runtime_config(resolved_settings, restored, db=db)
         _refresh_runtime_clients()
         app.state.settings = resolved_settings
         return {**result, "history": db.list_admin_config_revisions()}

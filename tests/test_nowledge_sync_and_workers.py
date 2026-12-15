@@ -323,3 +323,37 @@ def test_external_mcp_tools_discovery_and_ai_tool_loop(tmp_path: Path) -> None:
 
     asyncio.run(_run())
     db.close()
+
+
+def test_admin_ai_api_key_write_only_secret_store(tmp_path: Path) -> None:
+    from zzhuan.app import AdminRuntimeConfig, _apply_runtime_config
+    from zzhuan.config import Settings
+
+    db = Database(tmp_path / "hub.db")
+    db.init_schema()
+    db.set_admin_secret("ai_model:openai", "sk-secret-value-123")
+    assert db.get_admin_secret("ai_model:openai") == "sk-secret-value-123"
+
+    body = AdminRuntimeConfig.model_validate({
+        "ai_models": [{
+            "alias": "openai",
+            "base_url": "https://api.example.invalid/v1",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-new-secret-456",
+            "allowed_sources": ["*"],
+            "allowed_privacy_levels": ["public", "internal", "personal"],
+        }]
+    })
+    values = body.model_dump(mode="json")
+    for item in values["ai_models"]:
+        item.pop("api_key", None)
+    db.save_admin_config_revision(values, actor="admin", action="update")
+    rev = db.get_active_admin_config()
+    assert rev is not None
+    assert "api_key" not in rev["settings"]["ai_models"][0]
+
+    settings = Settings(db_path=str(tmp_path / "hub.db"))
+    _apply_runtime_config(settings, rev["settings"], db=db)
+    assert settings.ai_models[0].resolved_api_key() == "sk-secret-value-123"
+    assert settings.ai_models[0].allowed_privacy_levels == ["public", "internal", "personal"]
+    db.close()
