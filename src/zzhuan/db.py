@@ -536,13 +536,13 @@ class Database:
                     )""")
                     self._conn.execute("CREATE INDEX IF NOT EXISTS idx_admin_config_revisions_created ON admin_config_revisions(created_at DESC,revision_id DESC)")
                     self._insert_schema_migration(10, "admin_runtime_config_history")
-                if not self._schema_migration_applied(11):
+                if not self._schema_migration_applied(14):
                     self._conn.execute("""CREATE TABLE IF NOT EXISTS admin_secrets (
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     )""")
-                    self._insert_schema_migration(11, "admin_secrets")
+                    self._insert_schema_migration(14, "admin_secrets")
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
