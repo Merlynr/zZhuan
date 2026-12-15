@@ -729,16 +729,7 @@ def _ensure_default_workers(db: Database, settings: Settings) -> None:
     for item in defaults:
         if db.get_schedule(item["name"]) is None:
             sched = ScheduleIn.model_validate(item)
-            db.upsert_schedule(
-                name=sched.name,
-                kind=sched.kind,
-                action=sched.action,
-                interval_seconds=sched.interval_seconds,
-                run_at=None,
-                payload=sched.payload,
-                enabled=sched.enabled,
-                next_run_at=next_run(sched, now),
-            )
+            db.upsert_schedule(sched.model_dump(mode="json"), next_run(sched, now))
 
 
 async def _process_due_deliveries(

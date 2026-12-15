@@ -152,14 +152,16 @@ def test_ensure_default_workers_seeds_once(tmp_path: Path) -> None:
 
     # Existing schedule edits must not be overwritten
     db.upsert_schedule(
-        name="process-digests",
-        kind="interval",
-        action="process_digests",
-        interval_seconds=7200,
-        run_at=None,
-        payload={},
-        enabled=False,
-        next_run_at=datetime.now(timezone.utc).isoformat(),
+        {
+            "name": "process-digests",
+            "kind": "interval",
+            "action": "process_digests",
+            "interval_seconds": 7200,
+            "run_at": None,
+            "payload": {},
+            "enabled": False,
+        },
+        datetime.now(timezone.utc).isoformat(),
     )
     _ensure_default_workers(db, settings)
     updated = db.get_schedule("process-digests")
