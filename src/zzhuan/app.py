@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import hashlib
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ from zzhuan.delivery import DeliveryOutcome, SleepFn, TelegramSender, WebhookSen
 from zzhuan.mcp import create_mcp_router
 from zzhuan.nowledge import HellomanQuestClient, NowledgeMemClient
 from zzhuan.review import generate_review_report
+from zzhuan.scheduler import ScheduleIn, next_run
 
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("zzhuan.access")
@@ -70,6 +72,43 @@ class WeeklyReportRequest(BaseModel):
     max_events: int | None = Field(default=None, ge=0, le=200)
 
 
+PRIVACY_RANK = {"public": 0, "internal": 1, "personal": 2, "sensitive": 3, "secret": 4}
+
+
+def _govern_payload(
+    event: EventIn,
+    settings: Settings,
+    db: Database | None = None,
+    minimum_privacy_level: str = "personal",
+) -> EventIn | None:
+    data = event.model_dump()
+    tags = list(data.get("tags", []))
+    for rule in settings.data_rules:
+        if not rule.matches(event):
+            continue
+        if rule.action == "drop":
+            return None
+        if rule.cooldown_seconds and db is not None:
+            fingerprint = hashlib.sha256(
+                f"{event.source}|{event.event_type}|{event.summary}".encode()
+            ).hexdigest()
+            if db.rule_recently_fired(rule.name, fingerprint, rule.cooldown_seconds):
+                return None
+        tags.extend(rule.tags)
+        if rule.retention_class:
+            data["retention_class"] = rule.retention_class
+        if rule.privacy_level:
+            data["privacy_level"] = rule.privacy_level
+        if rule.cooldown_seconds:
+            # Same source event remains idempotent at storage. Cooldown is available
+            # to scheduled/derived triggers once a rule has an explicit fingerprint.
+            data["correlation_id"] = data.get("correlation_id") or f"rule:{rule.name}"
+    data["tags"] = list(dict.fromkeys(tags))[:32]
+    if PRIVACY_RANK[data["privacy_level"]] < PRIVACY_RANK[minimum_privacy_level]:
+        data["privacy_level"] = minimum_privacy_level
+    return EventIn.model_validate(data)
+
+
 async def _run_stock_web_sync(
     db: Database,
     settings: Settings,
@@ -91,9 +130,11 @@ async def _run_stock_web_sync(
         )
         raise
 
+    governed_events = [governed for event in result.events
+                       if (governed := _govern_payload(event, settings, db)) is not None]
     batch = db.ingest_batch_with_cursor(
         "stock-web",
-        result.events,
+        governed_events,
         result.cursor,
         lambda ev: settings.match_forward_rules(ev.source, ev.event_type, ev.level),
         create_deliveries=not result.is_backfill,
@@ -127,9 +168,11 @@ async def _run_helloman_sync(
         )
         raise
 
+    governed_events = [governed for event in result.events
+                       if (governed := _govern_payload(event, settings, db)) is not None]
     return db.ingest_batch_with_cursor(
         "helloman",
-        result.events,
+        governed_events,
         None,
         lambda ev: settings.match_forward_rules(ev.source, ev.event_type, ev.level),
         create_deliveries=True,
@@ -214,6 +257,87 @@ async def _process_due_deliveries(
         "failed": failed_count,
         "results": results,
     }
+
+
+async def _scheduled_loop(app: FastAPI, db: Database, settings: Settings) -> None:
+    next_prune = time.monotonic() + settings.prune_interval_seconds
+    while True:
+        now = datetime.now(timezone.utc)
+        for job in db.due_schedules(now.isoformat(), limit=20):
+            try:
+                action = job["action"]
+                if action == "poll_stock":
+                    await _run_stock_web_sync(db, settings, app.state.stock_adapter_factory())
+                elif action == "poll_helloman":
+                    await _run_helloman_sync(db, settings, app.state.helloman_adapter_factory())
+                elif action == "process_deliveries":
+                    await _process_due_deliveries(db, app.state.telegram_sender_factory(),
+                                                  app.state.webhook_sender_factory())
+                elif action == "emit_event":
+                    event = EventIn.model_validate(job["payload"]["event"])
+                    governed = _govern_payload(event, settings, db)
+                    if governed is not None:
+                        rules = settings.match_forward_rules(governed.source, governed.event_type, governed.level)
+                        db.ingest_event(governed, rules)
+                elif action == "ai_review":
+                    alias = job["payload"]["model_alias"]
+                    ai_principal = Principal(
+                        name="scheduled-ai-review",
+                        allowed_write_sources=frozenset(),
+                        allowed_read_sources=frozenset({"*"}),
+                        scopes=frozenset({"ai:use", "events:read"}),
+                        allowed_privacy_levels=frozenset({"public", "internal", "personal"}),
+                    )
+                    today = datetime.now(settings.zone).date()
+                    days = int(job["payload"].get("lookback_days", 7))
+                    report = await generate_review_report(
+                        db,
+                        ai_principal,
+                        settings.zone,
+                        date_from=today - timedelta(days=days - 1),
+                        date_to=today,
+                        nowledge_client=getattr(app.state, "nowledge_client", None),
+                        memory_limit=10,
+                        max_events=50,
+                        use_ai=True,
+                        ai_gateway=getattr(app.state, "ai_gateway", None),
+                        model_alias=alias,
+                    )
+                    draft = report["draft"]
+                    event = EventIn(
+                        source="ai-review",
+                        source_event_id=f"{job['name']}:{job['next_run_at']}",
+                        event_type="review.digest",
+                        occurred_at=now,
+                        summary=draft[:2000] or "Scheduled AI review completed",
+                        detail={"date_from": report.get("date_from"), "date_to": report.get("date_to"),
+                                "ai_used": report.get("ai_used", False), "citations": report.get("citations", {}),
+                                "fallback_draft": report.get("fallback_draft")},
+                        privacy_level="personal",
+                    )
+                    governed = _govern_payload(event, settings, db)
+                    if governed is not None:
+                        db.ingest_event(governed, settings.match_forward_rules(
+                            governed.source, governed.event_type, governed.level))
+                following = next_run(ScheduleIn.model_validate({
+                    "name": job["name"], "kind": job["kind"], "action": action,
+                    "interval_seconds": job["interval_seconds"], "run_at": job["run_at"],
+                    "payload": job["payload"], "enabled": job["enabled"],
+                }), now) if job["kind"] == "interval" else None
+                db.complete_schedule(job["name"], following)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Scheduled job '%s' failed", job["name"])
+                retry_at = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+                db.complete_schedule(job["name"], retry_at, str(exc)[:500])
+        if time.monotonic() >= next_prune:
+            try:
+                db.prune_expired_events(limit=1000)
+            except Exception:
+                logger.exception("Expired event cleanup failed")
+            next_prune = time.monotonic() + settings.prune_interval_seconds
+        await asyncio.sleep(2)
 
 
 async def _background_loop(
@@ -327,6 +451,7 @@ def create_app(
                     )
                 )
             )
+            tasks.append(asyncio.create_task(_scheduled_loop(app, db, resolved_settings)))
 
         try:
             yield
@@ -379,6 +504,10 @@ def create_app(
 
     app.state.nowledge_client = resolved_nowledge_client
     app.state.quest_client = resolved_quest_client
+    app.state.stock_adapter_factory = _build_stock_adapter
+    app.state.helloman_adapter_factory = _build_helloman_adapter
+    app.state.telegram_sender_factory = _build_telegram_sender
+    app.state.webhook_sender_factory = _build_webhook_sender
     app.state.ai_gateway = ai_gateway
 
     @app.middleware("http")
@@ -441,6 +570,12 @@ def create_app(
                 detail=f"Caller '{principal.name}' is not allowed to write source '{payload.source}'",
             )
 
+        if payload.hop_count >= resolved_settings.max_event_hops:
+            raise HTTPException(status_code=422, detail="Event forwarding hop limit exceeded")
+        governed = _govern_payload(payload, resolved_settings, db, principal.minimum_write_privacy_level)
+        if governed is None:
+            return {"created": False, "dropped": True, "reason": "data rule"}
+        payload = governed
         matched_rules = resolved_settings.match_forward_rules(
             payload.source, payload.event_type, payload.level
         )
@@ -483,6 +618,7 @@ def create_app(
             date_to=date_to,
             limit=limit,
             offset=offset,
+            allowed_privacy_levels=principal.allowed_privacy_levels,
         )
         result["items"] = [item.model_dump() for item in result["items"]]
         return result
@@ -501,6 +637,7 @@ def create_app(
             source=source,
             date_from=date_from,
             date_to=date_to,
+            allowed_privacy_levels=principal.allowed_privacy_levels,
         )
 
     @app.get("/v1/deliveries")
@@ -612,6 +749,11 @@ def create_app(
         out_items: list[dict[str, Any]] = []
 
         for ev in normalized:
+            if ev.hop_count >= resolved_settings.max_event_hops:
+                continue
+            ev = _govern_payload(ev, resolved_settings, db, principal.minimum_write_privacy_level)
+            if ev is None:
+                continue
             matched_rules = resolved_settings.match_forward_rules(
                 ev.source, ev.event_type, ev.level
             )
@@ -914,6 +1056,50 @@ def create_app(
             memory_limit=eff_memory_limit,
             max_events=eff_max_events,
         )
+
+    @app.get("/v1/admin/schedules")
+    def list_schedules(
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        return {"items": db.list_schedules()}
+
+    @app.put("/v1/admin/schedules/{name}")
+    def put_schedule(
+        name: str,
+        body: ScheduleIn,
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        if name != body.name:
+            raise HTTPException(status_code=422, detail="path name must match schedule name")
+        if body.action == "poll_stock" and not resolved_settings.stock_web.enabled:
+            raise HTTPException(status_code=422, detail="stock-web adapter is disabled")
+        if body.action == "poll_helloman" and not resolved_settings.helloman.enabled:
+            raise HTTPException(status_code=422, detail="helloman adapter is disabled")
+        if body.action == "ai_review":
+            aliases = {item.alias for item in resolved_settings.ai_models}
+            if body.payload.get("model_alias") not in aliases:
+                raise HTTPException(status_code=422, detail="ai_review requires a configured model_alias")
+            if not 1 <= int(body.payload.get("lookback_days", 7)) <= 90:
+                raise HTTPException(status_code=422, detail="lookback_days must be between 1 and 90")
+        try:
+            return db.upsert_schedule(body.model_dump(mode="json"), next_run(body).replace("+00:00", "Z"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/v1/admin/schedules/{name}", status_code=204)
+    def remove_schedule(
+        name: str,
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> Response:
+        del principal
+        if not db.delete_schedule(name):
+            raise HTTPException(status_code=404, detail="schedule not found")
+        return Response(status_code=204)
 
     @app.post("/v1/admin/backup")
     def admin_backup(

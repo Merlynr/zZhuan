@@ -49,6 +49,7 @@ class DatabaseProtocol(Protocol):
         date_to: date | None = None,
         limit: int = 50,
         offset: int = 0,
+        allowed_privacy_levels: frozenset[str] | None = None,
     ) -> dict[str, Any]: ...
 
     def summarize_events(
@@ -59,6 +60,7 @@ class DatabaseProtocol(Protocol):
         source: str | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
+        allowed_privacy_levels: frozenset[str] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -281,6 +283,7 @@ async def _tool_query_events(
         date_to=date_to,
         limit=limit,
         offset=offset,
+        allowed_privacy_levels=principal.allowed_privacy_levels,
     )
     return {
         "items": [_serialize_event(ev) for ev in result.get("items", [])],
@@ -313,6 +316,7 @@ async def _tool_list_helloman_tasks(
         date_to=date_to,
         limit=limit,
         offset=offset,
+        allowed_privacy_levels=principal.allowed_privacy_levels,
     )
     items = [_serialize_event(ev) for ev in result.get("items", [])]
     return {
@@ -373,6 +377,7 @@ async def _tool_get_review_context(
         source=str(source) if source is not None else None,
         date_from=date_from,
         date_to=date_to,
+        allowed_privacy_levels=principal.allowed_privacy_levels,
     )
 
     helloman_res = ctx.db.query_events(
@@ -383,6 +388,7 @@ async def _tool_get_review_context(
         date_to=date_to,
         limit=task_limit,
         offset=0,
+        allowed_privacy_levels=principal.allowed_privacy_levels,
     )
     helloman_tasks = [_serialize_event(ev) for ev in helloman_res.get("items", [])]
 

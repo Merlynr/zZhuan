@@ -39,6 +39,7 @@ class ReviewDatabaseProtocol(Protocol):
         date_to: date | None = None,
         limit: int = 50,
         offset: int = 0,
+        allowed_privacy_levels: frozenset[str] | None = None,
     ) -> dict[str, Any]: ...
 
     def summarize_events(
@@ -49,6 +50,7 @@ class ReviewDatabaseProtocol(Protocol):
         source: str | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
+        allowed_privacy_levels: frozenset[str] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -455,6 +457,7 @@ async def build_structured_review(
         source=source,
         date_from=date_from,
         date_to=date_to,
+        allowed_privacy_levels=principal.allowed_privacy_levels,
     )
 
     if max_events == 0:
@@ -468,6 +471,7 @@ async def build_structured_review(
             date_to=date_to,
             limit=max_events,
             offset=0,
+            allowed_privacy_levels=principal.allowed_privacy_levels,
         )
         serialized_events = [_serialize_event(ev) for ev in events_page.get("items", [])]
 

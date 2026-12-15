@@ -5,12 +5,14 @@ import json
 import sqlite3
 import threading
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
+
+from zzhuan.governance import govern_event
 
 if TYPE_CHECKING:
     from zzhuan.config import ForwardRule
@@ -39,6 +41,13 @@ class EventIn(BaseModel):
     level: str = Field(default="info", pattern="^(debug|info|warn|error|critical)$")
     visibility: str = Field(default="shared", max_length=64)
     detail: dict[str, Any] = Field(default_factory=dict)
+    privacy_level: str = Field(default="personal", pattern="^(public|internal|personal|sensitive|secret)$")
+    retention_class: str = Field(default="standard", pattern="^(ephemeral|short|standard|important|archive)$")
+    expires_at: datetime | None = None
+    tags: list[str] = Field(default_factory=list, max_length=32)
+    correlation_id: str | None = Field(default=None, max_length=128)
+    cause_event_id: str | None = Field(default=None, max_length=256)
+    hop_count: int = Field(default=0, ge=0, le=8)
     schema_version: str = Field(default="1.0", max_length=32)
 
 
@@ -53,6 +62,13 @@ class EventOut(BaseModel):
     level: str
     visibility: str
     detail: dict[str, Any]
+    privacy_level: str = "personal"
+    retention_class: str = "standard"
+    expires_at: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    correlation_id: str | None = None
+    cause_event_id: str | None = None
+    hop_count: int = 0
     schema_version: str
     created_at: str
 
@@ -92,6 +108,12 @@ def _compute_payload_hash(event: EventIn, occurred_iso: str) -> str:
         "level": event.level,
         "visibility": event.visibility,
         "detail": event.detail,
+        "privacy_level": event.privacy_level,
+        "retention_class": event.retention_class,
+        "tags": event.tags,
+        "correlation_id": event.correlation_id,
+        "cause_event_id": event.cause_event_id,
+        "hop_count": event.hop_count,
         "schema_version": event.schema_version,
     }
     raw = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -110,6 +132,13 @@ def _row_to_event(row: sqlite3.Row) -> EventOut:
         level=row["level"],
         visibility=row["visibility"],
         detail=json.loads(row["detail_json"]),
+        privacy_level=row["privacy_level"],
+        retention_class=row["retention_class"],
+        expires_at=row["expires_at"],
+        tags=json.loads(row["tags_json"]),
+        correlation_id=row["correlation_id"],
+        cause_event_id=row["cause_event_id"],
+        hop_count=row["hop_count"],
         schema_version=row["schema_version"],
         created_at=row["created_at"],
     )
@@ -180,6 +209,13 @@ class Database:
                     level TEXT NOT NULL,
                     visibility TEXT NOT NULL,
                     detail_json TEXT NOT NULL,
+                    privacy_level TEXT NOT NULL DEFAULT 'personal',
+                    retention_class TEXT NOT NULL DEFAULT 'standard',
+                    expires_at TEXT,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    correlation_id TEXT,
+                    cause_event_id TEXT,
+                    hop_count INTEGER NOT NULL DEFAULT 0,
                     schema_version TEXT NOT NULL,
                     payload_hash TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -252,6 +288,60 @@ class Database:
                     ON ai_usage_logs(app_name, alias, id DESC);
                 """
             )
+            event_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(events)")}
+            migrations = {
+                "privacy_level": "TEXT NOT NULL DEFAULT 'personal'",
+                "retention_class": "TEXT NOT NULL DEFAULT 'standard'",
+                "expires_at": "TEXT",
+                "tags_json": "TEXT NOT NULL DEFAULT '[]'",
+                "correlation_id": "TEXT",
+                "cause_event_id": "TEXT",
+                "hop_count": "INTEGER NOT NULL DEFAULT 0",
+            }
+            upgraded_events = False
+            for column, declaration in migrations.items():
+                if column not in event_columns:
+                    self._conn.execute(f"ALTER TABLE events ADD COLUMN {column} {declaration}")
+                    upgraded_events = True
+            if upgraded_events:
+                legacy_rows = self._conn.execute("SELECT * FROM events").fetchall()
+                for row in legacy_rows:
+                    raw = dict(row)
+                    raw["detail"] = json.loads(raw.pop("detail_json"))
+                    raw["tags"] = json.loads(raw.pop("tags_json") or "[]")
+                    raw.pop("id", None)
+                    raw.pop("occurred_ts", None)
+                    raw.pop("payload_hash", None)
+                    raw.pop("created_at", None)
+                    event = EventIn.model_validate(raw)
+                    created_at = datetime.fromisoformat(row["created_at"])
+                    event = govern_event(event, now=created_at)
+                    occurred_iso, occurred_ts = _normalize_occurred_at(event.occurred_at)
+                    self._conn.execute(
+                        """UPDATE events SET occurred_at=?,occurred_ts=?,summary=?,detail_json=?,
+                           privacy_level=?,retention_class=?,expires_at=?,tags_json=?,correlation_id=?,
+                           cause_event_id=?,hop_count=?,payload_hash=? WHERE id=?""",
+                        (occurred_iso, occurred_ts, event.summary,
+                         json.dumps(event.detail, ensure_ascii=False, separators=(",", ":")),
+                         event.privacy_level, event.retention_class,
+                         event.expires_at.isoformat() if event.expires_at else None,
+                         json.dumps(event.tags, ensure_ascii=False), event.correlation_id,
+                         event.cause_event_id, event.hop_count, _compute_payload_hash(event, occurred_iso), row["id"]),
+                    )
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL, action TEXT NOT NULL, interval_seconds INTEGER,
+                    run_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}',
+                    enabled INTEGER NOT NULL DEFAULT 1, next_run_at TEXT NOT NULL,
+                    last_run_at TEXT, last_error TEXT, created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at);
+                CREATE TABLE IF NOT EXISTS rule_state (
+                    rule_name TEXT NOT NULL, fingerprint TEXT NOT NULL, last_fired_at TEXT NOT NULL,
+                    PRIMARY KEY(rule_name, fingerprint)
+                );
+            """)
 
     def _insert_event_in_tx(
         self,
@@ -259,6 +349,7 @@ class Database:
         matched_rules: list[ForwardRule],
         now_iso: str,
     ) -> tuple[EventOut, bool, int]:
+        event = govern_event(event, now=datetime.fromisoformat(now_iso))
         occurred_iso, occurred_ts = _normalize_occurred_at(event.occurred_at)
         payload_hash = _compute_payload_hash(event, occurred_iso)
         detail_json = json.dumps(event.detail, ensure_ascii=False, separators=(",", ":"))
@@ -279,9 +370,10 @@ class Database:
             """
             INSERT INTO events (
                 source, source_event_id, event_type, occurred_at, occurred_ts,
-                summary, level, visibility, detail_json, schema_version,
+                summary, level, visibility, detail_json, privacy_level, retention_class,
+                expires_at, tags_json, correlation_id, cause_event_id, hop_count, schema_version,
                 payload_hash, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event.source,
@@ -293,6 +385,13 @@ class Database:
                 event.level,
                 event.visibility,
                 detail_json,
+                event.privacy_level,
+                event.retention_class,
+                event.expires_at.isoformat() if event.expires_at else None,
+                json.dumps(event.tags, ensure_ascii=False),
+                event.correlation_id,
+                event.cause_event_id,
+                event.hop_count,
                 event.schema_version,
                 payload_hash,
                 now_iso,
@@ -593,9 +692,10 @@ class Database:
         date_from: date | None,
         date_to: date | None,
         zone: ZoneInfo,
+        allowed_privacy_levels: frozenset[str] | None = None,
     ) -> tuple[str, list[Any], bool]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses: list[str] = ["(expires_at IS NULL OR expires_at > ?)"]
+        params: list[Any] = [_utc_now_iso()]
 
         if "*" not in allowed_sources:
             if not allowed_sources:
@@ -603,6 +703,13 @@ class Database:
             placeholders = ",".join("?" for _ in allowed_sources)
             clauses.append(f"source IN ({placeholders})")
             params.extend(sorted(allowed_sources))
+
+        if allowed_privacy_levels is not None:
+            if not allowed_privacy_levels:
+                return "1 = 0", [], True
+            placeholders = ",".join("?" for _ in allowed_privacy_levels)
+            clauses.append(f"privacy_level IN ({placeholders})")
+            params.extend(sorted(allowed_privacy_levels))
 
         if source is not None:
             if "*" not in allowed_sources and source not in allowed_sources:
@@ -641,9 +748,11 @@ class Database:
         date_to: date | None = None,
         limit: int = 50,
         offset: int = 0,
+        allowed_privacy_levels: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         where_sql, params, empty = self._build_where(
-            allowed_sources, source, event_type, level, date_from, date_to, zone
+            allowed_sources, source, event_type, level, date_from, date_to, zone,
+            allowed_privacy_levels,
         )
         if empty:
             return {
@@ -689,9 +798,11 @@ class Database:
         source: str | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
+        allowed_privacy_levels: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         where_sql, params, empty = self._build_where(
-            allowed_sources, source, None, None, date_from, date_to, zone
+            allowed_sources, source, None, None, date_from, date_to, zone,
+            allowed_privacy_levels,
         )
         if empty:
             return {
@@ -774,6 +885,81 @@ class Database:
             "offset": offset,
             "has_more": offset + len(items) < total,
         }
+
+
+    def upsert_schedule(self, schedule: dict[str, Any], next_run_at: str) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("""
+                INSERT INTO scheduled_jobs(name,kind,action,interval_seconds,run_at,payload_json,
+                    enabled,next_run_at,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(name) DO UPDATE SET kind=excluded.kind,action=excluded.action,
+                    interval_seconds=excluded.interval_seconds,run_at=excluded.run_at,
+                    payload_json=excluded.payload_json,enabled=excluded.enabled,
+                    next_run_at=excluded.next_run_at,last_error=NULL
+            """, (schedule["name"],schedule["kind"],schedule["action"],schedule.get("interval_seconds"),
+                  schedule.get("run_at"),json.dumps(schedule.get("payload",{})),int(schedule.get("enabled",True)),
+                  next_run_at,now))
+        return self.get_schedule(schedule["name"])
+
+    def get_schedule(self, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM scheduled_jobs WHERE name=?", (name,)).fetchone()
+        if row is None: return None
+        result=dict(row); result["payload"]=json.loads(result.pop("payload_json")); result["enabled"]=bool(result["enabled"])
+        return result
+
+    def list_schedules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows=self._conn.execute("SELECT * FROM scheduled_jobs ORDER BY name").fetchall()
+        result=[]
+        for row in rows:
+            item=dict(row); item["payload"]=json.loads(item.pop("payload_json")); item["enabled"]=bool(item["enabled"])
+            result.append(item)
+        return result
+
+    def due_schedules(self, now_iso: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows=self._conn.execute("SELECT * FROM scheduled_jobs WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at LIMIT ?",(now_iso,limit)).fetchall()
+        result=[]
+        for row in rows:
+            item=dict(row); item["payload"]=json.loads(item.pop("payload_json")); item["enabled"]=bool(item["enabled"])
+            result.append(item)
+        return result
+
+    def complete_schedule(self, name: str, next_run_at: str | None, error: str | None = None) -> None:
+        now=_utc_now_iso()
+        with self._lock:
+            self._conn.execute("""
+                UPDATE scheduled_jobs SET last_run_at=?,last_error=?,enabled=CASE WHEN ? IS NULL THEN 0 ELSE enabled END,
+                    next_run_at=COALESCE(?,next_run_at) WHERE name=?
+            """,(now,error,next_run_at,next_run_at,name))
+
+    def delete_schedule(self, name: str) -> bool:
+        with self._lock:
+            return self._conn.execute("DELETE FROM scheduled_jobs WHERE name=?",(name,)).rowcount == 1
+
+    def rule_recently_fired(self, name: str, fingerprint: str, cooldown_seconds: int, now: datetime | None=None) -> bool:
+        now=now or datetime.now(timezone.utc)
+        threshold=(now-timedelta(seconds=cooldown_seconds)).isoformat()
+        with self._lock:
+            row=self._conn.execute("SELECT last_fired_at FROM rule_state WHERE rule_name=? AND fingerprint=?",(name,fingerprint)).fetchone()
+            if row and row["last_fired_at"] >= threshold: return True
+            self._conn.execute("INSERT INTO rule_state VALUES(?,?,?) ON CONFLICT(rule_name,fingerprint) DO UPDATE SET last_fired_at=excluded.last_fired_at",(name,fingerprint,now.isoformat()))
+            return False
+
+    def prune_expired_events(self, now_iso: str | None=None, limit: int=1000) -> int:
+        now_iso=now_iso or _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur=self._conn.execute("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE expires_at IS NOT NULL AND expires_at<=? ORDER BY id LIMIT ?)",(now_iso,limit))
+                self._conn.execute("COMMIT")
+                return cur.rowcount
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def health_stats(self) -> dict[str, Any]:
         with self._lock:

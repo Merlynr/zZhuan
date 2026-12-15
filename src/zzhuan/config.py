@@ -23,6 +23,8 @@ class SourceCredential(BaseModel):
     allowed_write_sources: list[str] = Field(default_factory=list)
     allowed_read_sources: list[str] = Field(default_factory=list)
     scopes: list[str] = Field(default_factory=lambda: ["events:write", "events:read"])
+    allowed_privacy_levels: list[str] = Field(default_factory=lambda: ["public", "internal", "personal"])
+    minimum_write_privacy_level: str = Field(default="personal", pattern="^(public|internal|personal|sensitive|secret)$")
 
     def resolved_token(self) -> str | None:
         if self.token:
@@ -100,6 +102,25 @@ class ExternalMcpServer(BaseModel):
         return None
 
 
+class DataRule(BaseModel):
+    """Deterministic event governance rule evaluated before persistence."""
+
+    name: str
+    sources: list[str] = Field(default_factory=lambda: ["*"])
+    event_types: list[str] = Field(default_factory=lambda: ["*"])
+    levels: list[str] = Field(default_factory=lambda: ["*"])
+    action: str = Field(default="retain", pattern="^(retain|drop|tag)$")
+    tags: list[str] = Field(default_factory=list)
+    retention_class: str | None = Field(default=None, pattern="^(ephemeral|short|standard|important|archive)$")
+    privacy_level: str | None = Field(default=None, pattern="^(public|internal|personal|sensitive|secret)$")
+    cooldown_seconds: int = Field(default=0, ge=0, le=604800)
+
+    def matches(self, event: Any) -> bool:
+        return (("*" in self.sources or event.source in self.sources)
+                and ("*" in self.event_types or event.event_type in self.event_types)
+                and ("*" in self.levels or event.level in self.levels))
+
+
 class Settings(BaseModel):
     """Hub runtime configuration loaded from TOML and environment variables."""
 
@@ -109,6 +130,9 @@ class Settings(BaseModel):
     backup_dir: str = "./backups"
     credentials: list[SourceCredential] = Field(default_factory=list)
     forward_rules: list[ForwardRule] = Field(default_factory=list)
+    data_rules: list[DataRule] = Field(default_factory=list)
+    max_event_hops: int = Field(default=4, ge=1, le=8)
+    prune_interval_seconds: int = Field(default=3600, ge=60)
     telegram_bots: list[TelegramTarget] = Field(default_factory=list)
     webhook_targets: list[WebhookTarget] = Field(default_factory=list)
     retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)

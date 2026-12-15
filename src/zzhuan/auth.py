@@ -16,6 +16,8 @@ class Principal:
     allowed_write_sources: frozenset[str]
     allowed_read_sources: frozenset[str]
     scopes: frozenset[str]
+    allowed_privacy_levels: frozenset[str]
+    minimum_write_privacy_level: str = "personal"
 
     def can_write_source(self, source: str) -> bool:
         return "*" in self.allowed_write_sources or source in self.allowed_write_sources
@@ -40,6 +42,8 @@ def _authenticate_token(token: str, credentials: list[SourceCredential]) -> Prin
         allowed_write_sources=frozenset(matched.allowed_write_sources),
         allowed_read_sources=frozenset(matched.allowed_read_sources),
         scopes=frozenset(matched.scopes),
+        allowed_privacy_levels=frozenset(matched.allowed_privacy_levels),
+        minimum_write_privacy_level=matched.minimum_write_privacy_level,
     )
 
 

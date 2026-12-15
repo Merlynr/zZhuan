@@ -1,6 +1,8 @@
 timezone = "Asia/Shanghai"
 db_path = "./data/zzhuan.db"
 retention_days = 90
+max_event_hops = 4
+prune_interval_seconds = 3600
 backup_dir = "./backups"
 enable_background_workers = false
 
@@ -93,3 +95,22 @@ sources = ["sim-app"]
 levels = ["warn", "error", "critical"]
 target_type = "webhook"
 target_name = "https://example.invalid/webhook"
+
+# Rules run before persistence. PII patterns and credential-like fields are always redacted.
+# Matching "drop" rules discard the event without storing or forwarding it.
+[[data_rules]]
+name = "strip-routine-heartbeats"
+sources = ["*"]
+event_types = ["heartbeat", "health.ping"]
+levels = ["*"]
+action = "drop"
+
+[[data_rules]]
+name = "retain-important-alerts"
+sources = ["stock-web"]
+event_types = ["*"]
+levels = ["error", "critical"]
+action = "tag"
+tags = ["review"]
+retention_class = "important"
+privacy_level = "personal"
