@@ -126,20 +126,27 @@ class StockWebAdapter:
         async with _use_client(self.client, timeout=self.timeout) as client:
             for _ in range(self.max_pages):
                 params: dict[str, str] = {"pet": "1"}
-                if current_cursor is not None:
-                    params["cursor"] = current_cursor
+                # stock-web only includes its paginated feed when cursor is
+                # present; "initial" requests the first retained page.
+                params["cursor"] = current_cursor if current_cursor is not None else "initial"
 
                 resp = await client.get(url, params=params, headers=self._headers())
                 resp.raise_for_status()
                 data = resp.json()
+                if data.get("feed_error"):
+                    raise ValueError("stock-web monitor feed retrieval failed")
                 pages_fetched += 1
 
-                page_gap = bool(data.get("gap", False))
+                feed = data.get("feed")
+                page = feed if isinstance(feed, dict) else data
+                page_gap = bool(page.get("gap", False))
                 has_gap = has_gap or page_gap
 
-                raw_alerts = data.get("alerts")
+                raw_alerts = page.get("items")
                 if raw_alerts is None:
-                    raw_alerts = data.get("items") or []
+                    raw_alerts = data.get("items")
+                if raw_alerts is None:
+                    raw_alerts = data.get("alerts") or []
 
                 for alert in raw_alerts:
                     if not isinstance(alert, dict):
@@ -160,12 +167,12 @@ class StockWebAdapter:
                         )
                     )
 
-                next_cursor_raw = data.get("next_cursor")
+                next_cursor_raw = page.get("next_cursor")
                 if next_cursor_raw is None:
-                    next_cursor_raw = data.get("cursor")
+                    next_cursor_raw = page.get("cursor")
                 next_cursor = str(next_cursor_raw) if next_cursor_raw is not None else None
 
-                more = bool(data.get("more", False))
+                more = bool(page.get("more", False))
                 if not more:
                     if next_cursor is not None:
                         current_cursor = next_cursor
