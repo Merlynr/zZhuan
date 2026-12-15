@@ -41,6 +41,7 @@ def _make_stage4_settings(
                 allowed_write_sources=["stock-web", "helloman", "private-journal"],
                 allowed_read_sources=["stock-web", "helloman", "private-journal"],
                 scopes=["events:write", "events:read", "ai:use"],
+                allowed_event_fields=["*"],
             ),
             SourceCredential(
                 name="app-beta",
@@ -48,6 +49,7 @@ def _make_stage4_settings(
                 allowed_write_sources=["helloman"],
                 allowed_read_sources=["helloman"],
                 scopes=["events:read", "ai:use"],
+                allowed_event_fields=["*"],
             ),
             SourceCredential(
                 name="no-ai-app",
@@ -55,6 +57,7 @@ def _make_stage4_settings(
                 allowed_write_sources=["stock-web"],
                 allowed_read_sources=["stock-web"],
                 scopes=["events:read", "events:write"],
+                allowed_event_fields=["*"],
             ),
             SourceCredential(
                 name="admin-app",
@@ -62,6 +65,7 @@ def _make_stage4_settings(
                 allowed_write_sources=["*"],
                 allowed_read_sources=["*"],
                 scopes=["*"],
+                allowed_event_fields=["*"],
             ),
         ],
         stock_web=UpstreamSyncConfig(
@@ -85,6 +89,7 @@ def _make_stage4_settings(
                 alias="brief-default",
                 base_url="https://llm-primary.example.invalid/v1",
                 model="gpt-4o-mini-2025",
+                allowed_privacy_levels=["public", "internal", "personal"],
                 api_key="sk-primary-inline",
                 timeout_seconds=10.0,
                 max_output_tokens=120,
@@ -109,6 +114,7 @@ def _make_stage4_settings(
                 alias="local-private",
                 base_url="http://127.0.0.1:11434/v1",
                 model="qwen2.5:14b",
+                allowed_privacy_levels=["public", "internal", "personal", "sensitive"],
                 api_key_env="LOCAL_PRIVATE_API_KEY",
                 timeout_seconds=15.0,
                 max_output_tokens=512,

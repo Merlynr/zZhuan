@@ -18,6 +18,9 @@ class Principal:
     scopes: frozenset[str]
     allowed_privacy_levels: frozenset[str]
     minimum_write_privacy_level: str = "personal"
+    allowed_event_fields: frozenset[str] = frozenset({
+        "id", "source", "source_event_id", "event_type", "occurred_at", "summary", "level",
+    })
 
     def can_write_source(self, source: str) -> bool:
         return "*" in self.allowed_write_sources or source in self.allowed_write_sources
@@ -44,6 +47,7 @@ def _authenticate_token(token: str, credentials: list[SourceCredential]) -> Prin
         scopes=frozenset(matched.scopes),
         allowed_privacy_levels=frozenset(matched.allowed_privacy_levels),
         minimum_write_privacy_level=matched.minimum_write_privacy_level,
+        allowed_event_fields=frozenset(matched.allowed_event_fields),
     )
 
 

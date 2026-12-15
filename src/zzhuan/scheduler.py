@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 class ScheduleIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     kind: Literal["interval", "once"]
-    action: Literal["poll_stock", "poll_helloman", "process_deliveries", "emit_event", "ai_review"]
+    action: Literal["poll_stock", "poll_helloman", "process_deliveries", "process_digests", "emit_event", "ai_review"]
     interval_seconds: int | None = Field(default=None, ge=15, le=31_536_000)
     run_at: datetime | None = None
     payload: dict[str, Any] = Field(default_factory=dict)

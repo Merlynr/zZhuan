@@ -32,7 +32,7 @@ def _make_settings(db_path: Path) -> Settings:
                 token="token-admin",
                 allowed_write_sources=[],
                 allowed_read_sources=["*"],
-                scopes=["events:read", "deliveries:read"],
+                scopes=["events:read", "deliveries:read", "admin:manage"],
             ),
         ],
         forward_rules=[
@@ -251,7 +251,10 @@ def test_pagination_summary_and_restart_recovery(tmp_path: Path) -> None:
 
     # Simulate service restart using a brand new app instance on the same SQLite DB
     with TestClient(create_app(settings)) as restarted_client:
-        health = restarted_client.get("/health").json()
+        assert restarted_client.get("/health").json() == {"ok": True}
+        health = restarted_client.get(
+            "/v1/admin/health", headers={"Authorization": "Bearer token-admin"}
+        ).json()
         assert health["status"] == "ok"
         assert health["events_total"] == 3
         # a-2 (warn -> 1 rule) + a-3 (error -> 2 rules) = 3 pending deliveries

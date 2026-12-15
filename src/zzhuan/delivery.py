@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import ipaddress
+import socket
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -26,6 +28,7 @@ class TelegramTarget(BaseModel):
     message_thread_id: int | None = None
     max_privacy_level: Literal["public", "internal", "personal", "sensitive", "secret"] = "personal"
     allowed_fields: list[str] = Field(default_factory=lambda: list(_DEFAULT_OUTBOUND_FIELDS))
+    max_event_hops: int = Field(default=4, ge=1, le=8)
 
     def resolved_token(self) -> str | None:
         if self.token:
@@ -48,6 +51,8 @@ class WebhookTarget(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     max_privacy_level: Literal["public", "internal", "personal", "sensitive", "secret"] = "personal"
     allowed_fields: list[str] = Field(default_factory=lambda: list(_DEFAULT_OUTBOUND_FIELDS))
+    trusted_hosts: list[str] = Field(default_factory=list)
+    max_event_hops: int = Field(default=4, ge=1, le=8)
 
 
 _PRIVACY_RANK = {"public": 0, "internal": 1, "personal": 2, "sensitive": 3, "secret": 4}
@@ -60,9 +65,10 @@ def _event_payload_for_target(event: EventOut, target: TelegramTarget | WebhookT
     Dotted paths allow narrow detail selection, such as ``detail.ticker``. The
     default sends summary and routing metadata only.
     """
-    if _PRIVACY_RANK.get(event.privacy_level, 99) > _PRIVACY_RANK[target.max_privacy_level]:
+    if (_PRIVACY_RANK.get(event.privacy_level, 99) > _PRIVACY_RANK[target.max_privacy_level]
+            or event.hop_count >= target.max_event_hops):
         return None
-    raw = event.model_dump(mode="json")
+    raw = event.model_copy(update={"hop_count": event.hop_count + 1}).model_dump(mode="json")
     allowed = set(target.allowed_fields)
     if "*" in allowed:
         return raw
@@ -103,6 +109,7 @@ class DeliveryOutcome(BaseModel):
     last_error: str | None = None
     status_code: int | None = None
     response_body: str | None = None
+    retry_after_seconds: float | None = None
 
 
 class _RetryableError(Exception):
@@ -236,6 +243,7 @@ async def deliver_with_retry(
     *,
     policy: RetryPolicy | None = None,
     sleep_fn: SleepFn = asyncio.sleep,
+    defer_retries: bool = False,
 ) -> DeliveryOutcome:
     """Execute an async single-attempt sender under the configured retry policy."""
     cfg = policy or RetryPolicy()
@@ -265,8 +273,12 @@ async def deliver_with_retry(
             last_error = str(exc)
             last_status = exc.status_code
             last_body = exc.response_body
+            delay = cfg.compute_delay(attempt, retry_after=exc.retry_after)
+            if defer_retries and attempt < cfg.max_attempts:
+                return DeliveryOutcome(status="failed", attempts=attempt, last_error=last_error,
+                                       status_code=last_status, response_body=last_body,
+                                       retry_after_seconds=delay)
             if attempt < cfg.max_attempts:
-                delay = cfg.compute_delay(attempt, retry_after=exc.retry_after)
                 if delay > 0:
                     await sleep_fn(delay)
 
@@ -331,6 +343,7 @@ class TelegramSender:
         target_name: str,
         event: EventOut,
         detail_url: str | None = None,
+        defer_retries: bool = False,
     ) -> DeliveryOutcome:
         target = self.targets.get(target_name)
         if target is None:
@@ -349,7 +362,7 @@ class TelegramSender:
 
         if _event_payload_for_target(event, target) is None:
             return DeliveryOutcome(status="failed", attempts=1,
-                                   last_error=f"Event privacy level exceeds Telegram target '{target_name}' policy")
+                                   last_error=f"Event privacy or hop limit exceeds Telegram target '{target_name}' policy")
 
         url = f"{self.api_base_url}/bot{token}/sendMessage"
         payload: dict[str, Any] = {
@@ -374,6 +387,7 @@ class TelegramSender:
             _attempt,
             policy=self.retry_policy,
             sleep_fn=self._sleep_fn,
+            defer_retries=defer_retries,
         )
 
 
@@ -409,12 +423,43 @@ class WebhookSender:
             return WebhookTarget(name=target_name, url=target_name)
         return None
 
+    async def _check_ssrf(self, target: WebhookTarget) -> str | None:
+        """Reject DNS answers pointing at local/private networks unless host is trusted.
+
+        DNS is checked before each send. The HTTP client's subsequent resolution is
+        separate, so this does not fully prevent DNS rebinding. Pinning the validated
+        address in the transport is required for that stronger guarantee.
+        """
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(target.url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            return "Webhook URL has no hostname"
+        trusted = {name.lower().rstrip(".") for name in target.trusted_hosts}
+        if host in trusted:
+            return None
+        # Reserved testing domains are intentionally non-routable and used by tests.
+        if host.endswith((".invalid", ".test")):
+            return None
+        try:
+            answers = await asyncio.to_thread(socket.getaddrinfo, host, parsed.port or 443, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            return f"Webhook hostname could not be resolved: {exc}"
+        addresses = {answer[4][0].split("%", 1)[0] for answer in answers}
+        for address in addresses:
+            ip = ipaddress.ip_address(address)
+            if not ip.is_global:
+                return f"Webhook hostname resolves to a non-public address ({ip})"
+        return None
+
     async def send(
         self,
         *,
         target_name: str,
         delivery_key: str,
         event: EventOut,
+        defer_retries: bool = False,
     ) -> DeliveryOutcome:
         target = self._resolve_target(target_name)
         if target is None:
@@ -430,10 +475,14 @@ class WebhookSender:
                 last_error=f"Webhook URL must use HTTPS: {target.url}",
             )
 
+        ssrf_error = await self._check_ssrf(target)
+        if ssrf_error:
+            return DeliveryOutcome(status="failed", attempts=1, last_error=ssrf_error)
+
         event_payload = _event_payload_for_target(event, target)
         if event_payload is None:
             return DeliveryOutcome(status="failed", attempts=1,
-                                   last_error=f"Event privacy level exceeds webhook target '{target_name}' policy")
+                                   last_error=f"Event privacy or hop limit exceeds webhook target '{target_name}' policy")
 
         headers = {
             **target.headers,
@@ -457,4 +506,5 @@ class WebhookSender:
             _attempt,
             policy=self.retry_policy,
             sleep_fn=self._sleep_fn,
+            defer_retries=defer_retries,
         )

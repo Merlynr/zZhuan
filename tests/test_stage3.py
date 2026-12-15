@@ -29,6 +29,7 @@ def _make_stage3_settings(db_path: Path) -> Settings:
                 allowed_write_sources=["helloman", "stock-web"],
                 allowed_read_sources=["helloman", "stock-web"],
                 scopes=["events:write", "events:read"],
+                allowed_event_fields=["*"],
             ),
             SourceCredential(
                 name="reader-helloman",
@@ -36,6 +37,7 @@ def _make_stage3_settings(db_path: Path) -> Settings:
                 allowed_write_sources=[],
                 allowed_read_sources=["helloman"],
                 scopes=["events:read"],
+                allowed_event_fields=["*"],
             ),
             SourceCredential(
                 name="reader-stock",
@@ -43,6 +45,7 @@ def _make_stage3_settings(db_path: Path) -> Settings:
                 allowed_write_sources=[],
                 allowed_read_sources=["stock-web"],
                 scopes=["events:read"],
+                allowed_event_fields=["*"],
             ),
             SourceCredential(
                 name="mcp-writer",
@@ -50,6 +53,7 @@ def _make_stage3_settings(db_path: Path) -> Settings:
                 allowed_write_sources=["helloman", "stock-web"],
                 allowed_read_sources=["*"],
                 scopes=["events:read", "events:write", "mcp:write"],
+                allowed_event_fields=["*"],
             ),
         ],
         helloman=UpstreamSyncConfig(
@@ -207,6 +211,11 @@ def test_mcp_streamable_http_protocol_json_sse_and_session_lifecycle(tmp_path: P
         tools = {t["name"]: t for t in list_res.json()["result"]["tools"]}
         assert set(tools.keys()) == {
             "query_events",
+            "search_events",
+            "query_snapshots",
+            "query_related_events",
+            "event_volume",
+            "call_external_tool",
             "get_review_context",
             "list_helloman_tasks",
             "search_memories",
@@ -323,6 +332,16 @@ def test_permission_boundaries_and_cross_app_review_context(tmp_path: Path) -> N
         q_data = q_res.json()["result"]["structuredContent"]
         assert q_data["total"] == 2
         assert {item["source"] for item in q_data["items"]} == {"helloman"}
+
+        search_res = client.post(
+            "/mcp",
+            json=_rpc("tools/call", {"name": "search_events", "arguments": {"query": "review context"}}, req_id=10),
+            headers=_auth_headers("token-reader-helloman"),
+        )
+        assert search_res.status_code == 200
+        search_data = search_res.json()["result"]["structuredContent"]
+        assert search_data["total"] == 1
+        assert search_data["items"][0]["source_event_id"] == "hm-task-1"
 
         hm_res = client.post(
             "/mcp",

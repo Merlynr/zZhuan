@@ -14,8 +14,11 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from zzhuan.auth import Principal, get_current_principal
+from zzhuan.governance import sanitize_event_fields
 from zzhuan.config import Settings
 from zzhuan.nowledge import UpstreamHTTPError, UpstreamTimeoutError
+from zzhuan.snapshot_access import query_authorized_snapshots
+from zzhuan.external_mcp import ExternalMcpError, ExternalMcpProxy
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
 MCP_SESSION_HEADER = "Mcp-Session-Id"
@@ -51,6 +54,7 @@ class DatabaseProtocol(Protocol):
         offset: int = 0,
         allowed_privacy_levels: frozenset[str] | None = None,
     ) -> dict[str, Any]: ...
+    def search_events(self, query: str, **kwargs: Any) -> dict[str, Any]: ...
 
     def summarize_events(
         self,
@@ -62,6 +66,13 @@ class DatabaseProtocol(Protocol):
         date_to: date | None = None,
         allowed_privacy_levels: frozenset[str] | None = None,
     ) -> dict[str, Any]: ...
+
+    def query_related_events(self, **kwargs: Any) -> dict[str, Any]: ...
+
+    def aggregate_event_volume(self, **kwargs: Any) -> dict[str, Any]: ...
+
+    @property
+    def snapshot_store(self) -> Any: ...
 
 
 @runtime_checkable
@@ -173,6 +184,7 @@ class McpContext:
     nowledge_client: NowledgeMemClientProtocol | None = None
     quest_client: HellomanQuestClientProtocol | None = None
     idempotency_store: IdempotencyStoreProtocol | None = None
+    external_mcp_proxy: ExternalMcpProxy | None = None
     sessions: dict[str, McpSession] = field(default_factory=dict)
     _fallback_store: InMemoryIdempotencyStore = field(
         default_factory=InMemoryIdempotencyStore,
@@ -251,11 +263,11 @@ def _require_write_confirmation(args: dict[str, Any]) -> str:
     return operation_id
 
 
-def _serialize_event(item: Any) -> dict[str, Any]:
+def _serialize_event(item: Any, allowed_fields: Any = ("*",)) -> dict[str, Any]:
     if hasattr(item, "model_dump"):
-        return item.model_dump(mode="json")
+        return sanitize_event_fields(item, allowed_fields)
     if isinstance(item, dict):
-        return dict(item)
+        return sanitize_event_fields(item, allowed_fields)
     return dict(vars(item))
 
 
@@ -286,7 +298,7 @@ async def _tool_query_events(
         allowed_privacy_levels=principal.allowed_privacy_levels,
     )
     return {
-        "items": [_serialize_event(ev) for ev in result.get("items", [])],
+        "items": [_serialize_event(ev, principal.allowed_event_fields) for ev in result.get("items", [])],
         "total": result.get("total", 0),
         "limit": result.get("limit", limit),
         "offset": result.get("offset", offset),
@@ -294,6 +306,86 @@ async def _tool_query_events(
         "next_offset": result.get("next_offset"),
         "fetched_at": _utc_now_iso(),
     }
+
+
+async def _tool_query_snapshots(ctx: McpContext, principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
+    limit = _parse_int(args.get("limit"), "limit", default=50, minimum=1, maximum=200)
+    offset = _parse_int(args.get("offset"), "offset", default=0, minimum=0, maximum=100_000)
+    source = args.get("source")
+    entity_type = args.get("entity_type")
+    return query_authorized_snapshots(
+        ctx.db.snapshot_store, principal,
+        source=str(source) if source is not None else None,
+        entity_type=str(entity_type) if entity_type is not None else None,
+        limit=limit, offset=offset,
+    )
+
+
+async def _tool_query_related_events(ctx: McpContext, principal: Principal,
+                                    args: dict[str, Any]) -> dict[str, Any]:
+    correlation_id = args.get("correlation_id")
+    cause_event_id = args.get("cause_event_id")
+    entity_type = args.get("entity_type")
+    entity_id = args.get("entity_id")
+    if not any((correlation_id, cause_event_id, entity_type, entity_id)):
+        raise McpToolParamError("At least one relation or entity filter is required")
+    result = ctx.db.query_related_events(
+        allowed_sources=principal.allowed_read_sources,
+        allowed_privacy_levels=principal.allowed_privacy_levels,
+        zone=ctx.settings.zone,
+        correlation_id=str(correlation_id) if correlation_id is not None else None,
+        cause_event_id=str(cause_event_id) if cause_event_id is not None else None,
+        entity_type=str(entity_type) if entity_type is not None else None,
+        entity_id=str(entity_id) if entity_id is not None else None,
+        date_from=_parse_optional_date(args.get("date_from"), "date_from"),
+        date_to=_parse_optional_date(args.get("date_to"), "date_to"),
+        limit=_parse_int(args.get("limit"), "limit", default=50, minimum=1, maximum=200),
+        offset=_parse_int(args.get("offset"), "offset", default=0, minimum=0, maximum=100_000),
+    )
+    result["items"] = [_serialize_event(item) for item in result["items"]]
+    return result
+
+
+async def _tool_search_events(ctx: McpContext, principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
+    if "*" not in principal.allowed_event_fields and "summary" not in principal.allowed_event_fields:
+        return {"items": [], "total": 0, "limit": 50, "offset": 0,
+                "has_more": False, "next_offset": None}
+    date_from = _parse_optional_date(args.get("date_from"), "date_from")
+    date_to = _parse_optional_date(args.get("date_to"), "date_to")
+    limit = _parse_int(args.get("limit"), "limit", default=50, minimum=1, maximum=200)
+    offset = _parse_int(args.get("offset"), "offset", default=0, minimum=0, maximum=100_000)
+    result = ctx.db.search_events(
+        _require_non_empty_str(args, "query"),
+        allowed_sources=principal.allowed_read_sources,
+        allowed_privacy_levels=principal.allowed_privacy_levels,
+        zone=ctx.settings.zone,
+        source=str(args["source"]) if args.get("source") is not None else None,
+        date_from=date_from,
+        date_to=date_to,
+        limit=limit,
+        offset=offset,
+    )
+    result["items"] = [_serialize_event(item, principal.allowed_event_fields)
+                        for item in result.get("items", [])]
+    return result
+
+
+async def _tool_event_volume(ctx: McpContext, principal: Principal,
+                             args: dict[str, Any]) -> dict[str, Any]:
+    grain = args.get("grain", "day")
+    if grain not in {"hour", "day"}:
+        raise McpToolParamError("grain must be 'hour' or 'day'")
+    source = args.get("source")
+    if source is not None and not principal.can_read_source(str(source)):
+        return {"timezone": ctx.settings.zone.key, "grain": grain, "total": 0, "buckets": []}
+    return ctx.db.aggregate_event_volume(
+        allowed_sources=principal.allowed_read_sources,
+        allowed_privacy_levels=principal.allowed_privacy_levels,
+        zone=ctx.settings.zone, grain=grain,
+        source=str(source) if source is not None else None,
+        date_from=_parse_optional_date(args.get("date_from"), "date_from"),
+        date_to=_parse_optional_date(args.get("date_to"), "date_to"),
+    )
 
 
 async def _tool_list_helloman_tasks(
@@ -318,7 +410,7 @@ async def _tool_list_helloman_tasks(
         offset=offset,
         allowed_privacy_levels=principal.allowed_privacy_levels,
     )
-    items = [_serialize_event(ev) for ev in result.get("items", [])]
+    items = [_serialize_event(ev, principal.allowed_event_fields) for ev in result.get("items", [])]
     return {
         "source": "helloman",
         "items": items,
@@ -390,7 +482,7 @@ async def _tool_get_review_context(
         offset=0,
         allowed_privacy_levels=principal.allowed_privacy_levels,
     )
-    helloman_tasks = [_serialize_event(ev) for ev in helloman_res.get("items", [])]
+    helloman_tasks = [_serialize_event(ev, principal.allowed_event_fields) for ev in helloman_res.get("items", [])]
 
     memories: list[dict[str, Any]] = []
     memories_status = "not_configured"
@@ -557,7 +649,96 @@ async def _tool_save_memory(
     )
 
 
+async def _tool_call_external_mcp(ctx: McpContext, principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
+    if ctx.external_mcp_proxy is None:
+        raise McpUpstreamUnavailableError("No external MCP servers are configured")
+    server = _require_non_empty_str(args, "server")
+    tool = _require_non_empty_str(args, "tool")
+    arguments = args.get("arguments", {})
+    if not isinstance(arguments, dict):
+        raise McpToolParamError("arguments must be an object")
+    configured = next((item for item in ctx.settings.external_mcp_servers if item.name == server), None)
+    if configured is None:
+        raise McpToolParamError("external MCP server is not registered")
+    is_write = tool in configured.write_tools
+    if is_write:
+        operation_id = _require_write_confirmation(args)
+        store = ctx.resolve_idempotency_store()
+        payload_hash = _compute_payload_hash({"server":server,"tool":tool,"arguments":arguments})
+        async def run_write() -> dict[str, Any]:
+            try:
+                return await ctx.external_mcp_proxy.call(server_name=server, tool_name=tool,
+                    arguments=arguments, principal=principal, confirmed=True, operation_id=operation_id)
+            except ExternalMcpError as exc:
+                raise McpUpstreamUnavailableError(str(exc)) from exc
+        return await store.execute_idempotent_op(operation_id=operation_id,
+            op_type=f"external_mcp:{server}:{tool}", payload_hash=payload_hash, runner=run_write)
+    try:
+        return await ctx.external_mcp_proxy.call(server_name=server, tool_name=tool,
+            arguments=arguments, principal=principal)
+    except ExternalMcpError as exc:
+        raise McpUpstreamUnavailableError(str(exc)) from exc
+
+
 TOOL_REGISTRY: dict[str, ToolDefinition] = {
+    "search_events": ToolDefinition(
+        name="search_events",
+        description="Search event summaries with Chinese substring support and caller source/privacy filters.",
+        required_scope="events:read",
+        input_schema={"type":"object","required":["query"],"properties":{
+            "query":{"type":"string","minLength":1,"maxLength":200},
+            "source":{"type":"string"},"date_from":{"type":"string"},"date_to":{"type":"string"},
+            "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
+            "offset":{"type":"integer","minimum":0,"default":0},
+        }},
+        handler=_tool_search_events,
+    ),
+    "call_external_tool": ToolDefinition(
+        name="call_external_tool",
+        description="Call a tool registered on an external MCP server with per-tool access checks.",
+        required_scope="events:read",
+        input_schema={"type":"object","required":["server","tool"],"properties":{
+            "server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},
+            "confirmed":{"type":"boolean"},"operation_id":{"type":"string"},
+        }},
+        handler=_tool_call_external_mcp,
+    ),
+    "query_snapshots": ToolDefinition(
+        name="query_snapshots",
+        description="Query latest entity snapshots within the caller's authorized source and privacy grants.",
+        required_scope="events:read",
+        input_schema={"type": "object", "properties": {
+            "source": {"type": "string"}, "entity_type": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+        }},
+        handler=_tool_query_snapshots,
+    ),
+    "query_related_events": ToolDefinition(
+        name="query_related_events",
+        description="Query related events by correlation, cause, entity, or date within authorized source and privacy grants.",
+        required_scope="events:read",
+        input_schema={"type": "object", "properties": {
+            "correlation_id": {"type": "string"}, "cause_event_id": {"type": "string"},
+            "entity_type": {"type": "string"}, "entity_id": {"type": "string"},
+            "date_from": {"type": "string", "description": "YYYY-MM-DD"},
+            "date_to": {"type": "string", "description": "YYYY-MM-DD"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+        }},
+        handler=_tool_query_related_events,
+    ),
+    "event_volume": ToolDefinition(
+        name="event_volume",
+        description="Count authorized events in local-time hourly or daily buckets.",
+        required_scope="events:read",
+        input_schema={"type": "object", "properties": {
+            "grain": {"type": "string", "enum": ["hour", "day"], "default": "day"},
+            "source": {"type": "string"}, "date_from": {"type": "string"},
+            "date_to": {"type": "string"},
+        }},
+        handler=_tool_event_volume,
+    ),
     "query_events": ToolDefinition(
         name="query_events",
         description="Query hub events within the caller's authorized read sources.",
@@ -722,6 +903,11 @@ def _default_get_context(request: Request) -> McpContext:
         nowledge_client=getattr(request.app.state, "nowledge_client", None),
         quest_client=getattr(request.app.state, "quest_client", None),
         idempotency_store=getattr(request.app.state, "idempotency_store", None),
+        external_mcp_proxy=ExternalMcpProxy(
+            request.app.state.settings.external_mcp_servers,
+            client=getattr(request.app.state, "http_client", None),
+            audit=getattr(request.app.state.db, "record_external_mcp_audit", None),
+        ) if request.app.state.settings.external_mcp_servers else None,
     )
     request.app.state.mcp_context = ctx
     return ctx

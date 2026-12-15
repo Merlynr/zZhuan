@@ -58,9 +58,11 @@ def test_schedule_api_persists_interval_jobs_and_applies_data_rules(tmp_path: Pa
         db_path=str(tmp_path / "hub.db"),
         credentials=[
             SourceCredential(name="writer", token="writer-token", allowed_write_sources=["app"],
-                             allowed_read_sources=["*"], scopes=["events:write", "events:read"]),
+                             allowed_read_sources=["*"], scopes=["events:write", "events:read"],
+                             allowed_event_fields=["*"]),
             SourceCredential(name="admin", token="admin-token", allowed_write_sources=["*"],
-                             allowed_read_sources=["*"], scopes=["admin:manage", "events:read"]),
+                             allowed_read_sources=["*"], scopes=["admin:manage", "events:read"],
+                             allowed_event_fields=["*"]),
         ],
         data_rules=[DataRule(name="drop-health", event_types=["health.ping"], action="drop")],
         enable_background_workers=False,
@@ -104,5 +106,17 @@ def test_rule_cooldown_suppresses_repeated_fingerprints(tmp_path: Path) -> None:
     try:
         assert db.rule_recently_fired("repeat", "same-event", 60) is False
         assert db.rule_recently_fired("repeat", "same-event", 60) is True
+    finally:
+        db.close()
+
+
+def test_cooldown_check_does_not_consume_before_successful_write(tmp_path: Path) -> None:
+    db = Database(tmp_path / "cooldown-read.db")
+    db.init_schema()
+    try:
+        assert not db.rule_is_cooling("retry", "fingerprint", 60)
+        assert not db.rule_is_cooling("retry", "fingerprint", 60)
+        db.mark_rule_fired("retry", "fingerprint")
+        assert db.rule_is_cooling("retry", "fingerprint", 60)
     finally:
         db.close()

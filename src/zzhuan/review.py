@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from zzhuan.auth import Principal
+from zzhuan.governance import sanitize_event_fields
 
 logger = logging.getLogger(__name__)
 
@@ -462,6 +463,7 @@ async def build_structured_review(
 
     if max_events == 0:
         serialized_events: list[dict[str, Any]] = []
+        event_privacy_levels: list[str] = []
     else:
         events_page = db.query_events(
             allowed_sources=principal.allowed_read_sources,
@@ -473,7 +475,10 @@ async def build_structured_review(
             offset=0,
             allowed_privacy_levels=principal.allowed_privacy_levels,
         )
-        serialized_events = [_serialize_event(ev) for ev in events_page.get("items", [])]
+        raw_events = events_page.get("items", [])
+        event_privacy_levels = [ev.privacy_level for ev in raw_events]
+        serialized_events = [sanitize_event_fields(ev, principal.allowed_event_fields)
+                             for ev in raw_events]
 
     highlights = _split_highlights(serialized_events)
     sync_status = _build_sync_status(summary, serialized_events)
@@ -555,6 +560,7 @@ async def build_structured_review(
         "summary": summary,
         "highlights": highlights,
         "events": serialized_events,
+        "_event_privacy_levels": event_privacy_levels,
         "sync_status": sync_status,
         "memories": memories,
         "memories_status": memories_status,
@@ -626,6 +632,41 @@ def _resolve_alias_policy(
 
     effective_fields = [str(f) for f in raw_fields if str(f)]
     return effective_sources, effective_fields
+
+
+def _intersect_event_fields(alias_fields: Sequence[str], caller_fields: Sequence[str]) -> list[str]:
+    """Intersect model and caller field grants, expanding broad detail grants safely."""
+    caller = set(map(str, caller_fields))
+    if "*" in caller:
+        return list(dict.fromkeys(alias_fields))
+    result = []
+    for field in alias_fields:
+        if not field.startswith("detail"):
+            if field in caller:
+                result.append(field)
+        elif field == "detail":
+            if "detail" in caller:
+                result.append(field)
+            elif "detail.*" not in caller:
+                result.extend(f for f in caller if f.startswith("detail."))
+            continue
+        if field == "detail.*":
+            if "detail" in caller or "detail.*" in caller:
+                result.append(field)
+            else:
+                result.extend(f for f in caller_fields if f.startswith("detail.") and f != "detail.*")
+            continue
+        if field in caller or "detail" in caller or "detail.*" in caller:
+            result.append(field)
+        else:
+            for grant in caller:
+                if not grant.startswith("detail."):
+                    continue
+                if field.startswith(grant + "."):
+                    result.append(field)
+                elif grant.startswith(field + "."):
+                    result.append(grant)
+    return list(dict.fromkeys(result))
 
 
 def _build_outbound_context(
@@ -728,6 +769,7 @@ async def generate_review_report(
         max_events=max_events,
         now=now,
     )
+    event_privacy_levels = structured.pop("_event_privacy_levels", {})
 
     if not use_ai:
         return {
@@ -759,6 +801,7 @@ async def generate_review_report(
             allowed_sources,
             allowed_fields,
         )
+        effective_fields = _intersect_event_fields(effective_fields, principal.allowed_event_fields)
         raw_events = structured["events"]
         sanitized_events = sanitize_events_for_model(
             raw_events,
@@ -776,8 +819,19 @@ async def generate_review_report(
 
         alias_configs = getattr(ai_gateway, "_aliases", {})
         alias_config = alias_configs.get(model_alias) if isinstance(alias_configs, Mapping) else None
+        locality = getattr(alias_config, "locality", "cloud")
+        restricted_levels = {"sensitive", "secret"}
+        allowed_source_set = set(effective_sources)
+        restricted_events = [
+            (ev, event_privacy_levels[index]) for index, ev in enumerate(structured["events"])
+            if index < len(event_privacy_levels) and event_privacy_levels[index] in restricted_levels
+            and ("*" in allowed_source_set or ev.get("source") in allowed_source_set)
+        ]
+        if restricted_events and locality != "local":
+            raise PermissionError("Restricted events require an explicitly local AI model alias")
         allowed_memory_fields = getattr(alias_config, "allowed_memory_fields", ["memory_id", "title", "labels", "updated_at"])
         outbound_policy["allowed_memory_fields"] = list(allowed_memory_fields)
+        outbound_policy["locality"] = locality
 
         outbound_context = _build_outbound_context(
             structured,
@@ -785,8 +839,16 @@ async def generate_review_report(
             effective_sources,
             allowed_memory_fields,
         )
+        privacy_rank = {"public": 0, "internal": 1, "personal": 2, "sensitive": 3, "secret": 4}
+        selected_privacy = [
+            event_privacy_levels[index] if index < len(event_privacy_levels) else "personal"
+            for index, ev in enumerate(structured["events"])
+            if "*" in allowed_source_set or ev.get("source") in allowed_source_set
+        ]
+        outbound_privacy_level = max(selected_privacy, key=lambda level: privacy_rank.get(level, 2), default="public")
         payload = {
             "model": model_alias,
+            "zzhuan_privacy_level": outbound_privacy_level,
             "messages": [
                 {
                     "role": "system",

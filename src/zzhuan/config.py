@@ -6,9 +6,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from zzhuan.delivery import RetryPolicy, TelegramTarget, WebhookTarget
+
+DEFAULT_ALLOWED_EVENT_FIELDS = [
+    "id", "source", "source_event_id", "event_type", "occurred_at", "summary", "level",
+]
 
 if TYPE_CHECKING:
     from zzhuan.ai import ModelAliasConfig
@@ -24,6 +28,7 @@ class SourceCredential(BaseModel):
     allowed_read_sources: list[str] = Field(default_factory=list)
     scopes: list[str] = Field(default_factory=lambda: ["events:write", "events:read"])
     allowed_privacy_levels: list[str] = Field(default_factory=lambda: ["public", "internal", "personal"])
+    allowed_event_fields: list[str] = Field(default_factory=lambda: list(DEFAULT_ALLOWED_EVENT_FIELDS))
     minimum_write_privacy_level: str = Field(default="personal", pattern="^(public|internal|personal|sensitive|secret)$")
 
     def resolved_token(self) -> str | None:
@@ -43,6 +48,8 @@ class ForwardRule(BaseModel):
     levels: list[str] = Field(default_factory=lambda: ["*"])
     target_type: str = "webhook"
     target_name: str
+    mode: str = Field(default="instant", pattern="^(instant|digest)$")
+    digest_window_seconds: int = Field(default=3600, ge=60, le=86400)
 
     def matches(self, source: str, event_type: str, level: str) -> bool:
         return (
@@ -94,12 +101,35 @@ class ExternalMcpServer(BaseModel):
     url: str
     token_env: str | None = None
     allowed_tools: list[str] = Field(default_factory=list)
+    read_tools: list[str] | None = None
     write_tools: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_tool_scopes(self):
+        if self.read_tools is None:
+            self.read_tools = [tool for tool in self.allowed_tools if tool not in self.write_tools]
+        if not set(self.read_tools + self.write_tools) <= set(self.allowed_tools):
+            raise ValueError("read_tools and write_tools must be subsets of allowed_tools")
+        return self
 
     def resolved_token(self) -> str | None:
         if self.token_env:
             return os.environ.get(self.token_env)
         return None
+
+
+class InboundWebhookConfig(BaseModel):
+    """Trusted webhook source, environment-backed signing key, and field map."""
+
+    name: str = Field(min_length=1, max_length=100)
+    source: str = Field(min_length=1, max_length=128)
+    secret_env: str = Field(min_length=1, max_length=200)
+    field_paths: dict[str, str] = Field(default_factory=dict)
+    defaults: dict[str, Any] = Field(default_factory=dict)
+    max_skew_seconds: int = Field(default=300, ge=1, le=3600)
+
+    def resolved_secret(self) -> str | None:
+        return os.environ.get(self.secret_env)
 
 
 class DataRule(BaseModel):
@@ -140,6 +170,7 @@ class Settings(BaseModel):
     helloman: UpstreamSyncConfig = Field(default_factory=UpstreamSyncConfig)
     nowledge_mem: NowledgeMemConfig = Field(default_factory=NowledgeMemConfig)
     external_mcp_servers: list[ExternalMcpServer] = Field(default_factory=list)
+    inbound_webhooks: list[InboundWebhookConfig] = Field(default_factory=list)
     ai_models: list[ModelAliasConfig] = Field(default_factory=list)
     enable_background_workers: bool = False
 

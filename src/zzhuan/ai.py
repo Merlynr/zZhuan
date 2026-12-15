@@ -5,11 +5,12 @@ import inspect
 import json
 import os
 import time
+from datetime import datetime, timezone
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from zzhuan.auth import Principal
 
@@ -74,6 +75,8 @@ class ModelAliasConfig(BaseModel):
     alias: str
     base_url: str
     model: str
+    locality: Literal["local", "cloud"] = "cloud"
+    allowed_privacy_levels: list[Literal["public", "internal", "personal", "sensitive", "secret"]] | None = None
     api_key: str | None = None
     api_key_env: str | None = None
     timeout_seconds: float = Field(default=30.0, gt=0.0)
@@ -85,6 +88,17 @@ class ModelAliasConfig(BaseModel):
     allowed_memory_fields: list[str] = Field(default_factory=lambda: ["memory_id", "title", "labels", "updated_at"])
     max_concurrency: int = Field(default=4, ge=1)
     max_requests_per_app: int | None = Field(default=None, ge=0)
+    request_budget_per_app: dict[str, int] = Field(default_factory=dict)
+    max_requests_per_task: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def set_privacy_defaults(self):
+        if self.allowed_privacy_levels is None:
+            self.allowed_privacy_levels = (
+                ["public", "internal"] if self.locality == "cloud"
+                else ["public", "internal", "personal", "sensitive"]
+            )
+        return self
 
     def resolved_api_key(self) -> str | None:
         """Return explicit API key or fall back to the configured environment variable."""
@@ -177,6 +191,7 @@ class AiGateway:
         *,
         client: httpx.AsyncClient | None = None,
         record_usage: UsageRecorder | None = None,
+        reserve_budget: Callable[[str, str, str | None, int | None, int | None], bool | Awaitable[bool]] | None = None,
     ) -> None:
         if isinstance(aliases, Mapping):
             self._aliases = dict(aliases)
@@ -184,6 +199,7 @@ class AiGateway:
             self._aliases = {cfg.alias: cfg for cfg in aliases}
         self._client = client
         self._record_usage = record_usage
+        self._reserve_budget = reserve_budget
         self.usage_records: list[AiUsageRecord] = []
         self._in_flight: dict[tuple[str, str], int] = {}
         self._request_counts: dict[tuple[str, str], int] = {}
@@ -216,6 +232,10 @@ class AiGateway:
                 "max_output_tokens": cfg.max_output_tokens,
                 "allowed_sources": list(cfg.allowed_sources),
                 "allowed_fields": list(cfg.allowed_fields),
+                "locality": cfg.locality,
+                "allowed_privacy_levels": list(cfg.allowed_privacy_levels or []),
+                "request_budget_per_app": dict(cfg.request_budget_per_app),
+                "max_requests_per_task": cfg.max_requests_per_task,
             }
             for cfg in self._aliases.values()
             if cfg.allows_app(principal.name)
@@ -236,24 +256,62 @@ class AiGateway:
         cfg = self.get_authorized_alias(principal, alias_name)
         effective_stream = bool(stream or payload.get("stream", False))
 
+        privacy_level = payload.get("zzhuan_privacy_level", "personal")
+        if privacy_level not in {"public", "internal", "personal", "sensitive", "secret"}:
+            raise AiPermissionError("Invalid zzhuan_privacy_level")
+        if privacy_level not in (cfg.allowed_privacy_levels or []):
+            raise AiPermissionError(
+                f"Alias '{cfg.alias}' is not permitted to receive {privacy_level} data"
+            )
+
+        budget_day = datetime.now(timezone.utc).date().isoformat()
         key = (cfg.alias, principal.name)
+        task_id = payload.get("zzhuan_task_id")
+        request_key = (cfg.alias, principal.name, budget_day)
+        task_key = (cfg.alias, principal.name, budget_day, str(task_id)) if task_id else None
         rate_limit_error: str | None = None
         async with self._lock:
             active = self._in_flight.get(key, 0)
-            used = self._request_counts.get(key, 0)
+            used = self._request_counts.get(request_key, 0)
+            app_budget = cfg.request_budget_per_app.get(
+                principal.name, cfg.request_budget_per_app.get("*", cfg.max_requests_per_app)
+            )
+            task_used = self._request_counts.get(task_key, 0) if task_key else 0
             if active >= cfg.max_concurrency:
                 rate_limit_error = (
                     f"Concurrency limit ({cfg.max_concurrency}) reached for app "
                     f"'{principal.name}' on alias '{cfg.alias}'"
                 )
-            elif cfg.max_requests_per_app is not None and used >= cfg.max_requests_per_app:
+            elif app_budget is not None and used >= app_budget:
                 rate_limit_error = (
-                    f"Request quota ({cfg.max_requests_per_app}) exceeded for app "
+                    f"Request quota ({app_budget}) exceeded for app "
                     f"'{principal.name}' on alias '{cfg.alias}'"
                 )
+            elif task_key and cfg.max_requests_per_task is not None and task_used >= cfg.max_requests_per_task:
+                rate_limit_error = f"Request quota ({cfg.max_requests_per_task}) exceeded for task '{task_id}'"
             else:
                 self._in_flight[key] = active + 1
-                self._request_counts[key] = used + 1
+                self._request_counts[request_key] = used + 1
+                if task_key:
+                    self._request_counts[task_key] = task_used + 1
+
+        if rate_limit_error is None and self._reserve_budget is not None:
+            app_budget = cfg.request_budget_per_app.get(
+                principal.name, cfg.request_budget_per_app.get("*", cfg.max_requests_per_app)
+            )
+            try:
+                reserved = self._reserve_budget(
+                    principal.name, cfg.alias, str(task_id) if task_id else None,
+                    app_budget, cfg.max_requests_per_task,
+                )
+                if inspect.isawaitable(reserved):
+                    reserved = await reserved
+                if not reserved:
+                    rate_limit_error = "Persistent AI request budget exceeded"
+            except Exception as exc:
+                rate_limit_error = f"Persistent AI request budget unavailable: {type(exc).__name__}"
+            if rate_limit_error is not None:
+                await self._release_concurrency(key)
 
         if rate_limit_error is not None:
             await self._emit_usage(
@@ -317,6 +375,8 @@ class AiGateway:
         stream: bool,
     ) -> dict[str, Any]:
         forward = dict(payload)
+        forward.pop("zzhuan_privacy_level", None)
+        forward.pop("zzhuan_task_id", None)
         forward["model"] = cfg.model
         forward["stream"] = stream
 

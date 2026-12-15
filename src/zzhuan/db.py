@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 
 from zzhuan.governance import govern_event
+from zzhuan.state_store import EntitySnapshotStore, SnapshotResult
 
 if TYPE_CHECKING:
     from zzhuan.config import ForwardRule
@@ -185,10 +187,17 @@ class Database:
             isolation_level=None,
         )
         self._conn.row_factory = sqlite3.Row
+        self._snapshot_store: EntitySnapshotStore | None = None
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA foreign_keys=ON")
+
+    @property
+    def snapshot_store(self) -> EntitySnapshotStore:
+        if self._snapshot_store is None:
+            self._snapshot_store = EntitySnapshotStore(self._conn, self._lock)
+        return self._snapshot_store
 
     def close(self) -> None:
         with self._lock:
@@ -198,6 +207,12 @@ class Database:
         with self._lock:
             self._conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     source TEXT NOT NULL,
@@ -209,13 +224,6 @@ class Database:
                     level TEXT NOT NULL,
                     visibility TEXT NOT NULL,
                     detail_json TEXT NOT NULL,
-                    privacy_level TEXT NOT NULL DEFAULT 'personal',
-                    retention_class TEXT NOT NULL DEFAULT 'standard',
-                    expires_at TEXT,
-                    tags_json TEXT NOT NULL DEFAULT '[]',
-                    correlation_id TEXT,
-                    cause_event_id TEXT,
-                    hop_count INTEGER NOT NULL DEFAULT 0,
                     schema_version TEXT NOT NULL,
                     payload_hash TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -288,60 +296,311 @@ class Database:
                     ON ai_usage_logs(app_name, alias, id DESC);
                 """
             )
-            event_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(events)")}
-            migrations = {
-                "privacy_level": "TEXT NOT NULL DEFAULT 'personal'",
-                "retention_class": "TEXT NOT NULL DEFAULT 'standard'",
-                "expires_at": "TEXT",
-                "tags_json": "TEXT NOT NULL DEFAULT '[]'",
-                "correlation_id": "TEXT",
-                "cause_event_id": "TEXT",
-                "hop_count": "INTEGER NOT NULL DEFAULT 0",
-            }
-            upgraded_events = False
-            for column, declaration in migrations.items():
-                if column not in event_columns:
-                    self._conn.execute(f"ALTER TABLE events ADD COLUMN {column} {declaration}")
-                    upgraded_events = True
-            if upgraded_events:
-                legacy_rows = self._conn.execute("SELECT * FROM events").fetchall()
-                for row in legacy_rows:
-                    raw = dict(row)
-                    raw["detail"] = json.loads(raw.pop("detail_json"))
-                    raw["tags"] = json.loads(raw.pop("tags_json") or "[]")
-                    raw.pop("id", None)
-                    raw.pop("occurred_ts", None)
-                    raw.pop("payload_hash", None)
-                    raw.pop("created_at", None)
-                    event = EventIn.model_validate(raw)
-                    created_at = datetime.fromisoformat(row["created_at"])
-                    event = govern_event(event, now=created_at)
-                    occurred_iso, occurred_ts = _normalize_occurred_at(event.occurred_at)
-                    self._conn.execute(
-                        """UPDATE events SET occurred_at=?,occurred_ts=?,summary=?,detail_json=?,
-                           privacy_level=?,retention_class=?,expires_at=?,tags_json=?,correlation_id=?,
-                           cause_event_id=?,hop_count=?,payload_hash=? WHERE id=?""",
-                        (occurred_iso, occurred_ts, event.summary,
-                         json.dumps(event.detail, ensure_ascii=False, separators=(",", ":")),
-                         event.privacy_level, event.retention_class,
-                         event.expires_at.isoformat() if event.expires_at else None,
-                         json.dumps(event.tags, ensure_ascii=False), event.correlation_id,
-                         event.cause_event_id, event.hop_count, _compute_payload_hash(event, occurred_iso), row["id"]),
-                    )
-            self._conn.executescript("""
-                CREATE TABLE IF NOT EXISTS scheduled_jobs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
-                    kind TEXT NOT NULL, action TEXT NOT NULL, interval_seconds INTEGER,
-                    run_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}',
-                    enabled INTEGER NOT NULL DEFAULT 1, next_run_at TEXT NOT NULL,
-                    last_run_at TEXT, last_error TEXT, created_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at);
-                CREATE TABLE IF NOT EXISTS rule_state (
-                    rule_name TEXT NOT NULL, fingerprint TEXT NOT NULL, last_fired_at TEXT NOT NULL,
-                    PRIMARY KEY(rule_name, fingerprint)
-                );
-            """)
+            self._record_schema_migration(1, "core_schema")
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(2):
+                    event_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(events)")}
+                    migrations = {
+                        "privacy_level": "TEXT NOT NULL DEFAULT 'personal'",
+                        "retention_class": "TEXT NOT NULL DEFAULT 'standard'",
+                        "expires_at": "TEXT",
+                        "tags_json": "TEXT NOT NULL DEFAULT '[]'",
+                        "correlation_id": "TEXT",
+                        "cause_event_id": "TEXT",
+                        "hop_count": "INTEGER NOT NULL DEFAULT 0",
+                    }
+                    upgraded_events = False
+                    for column, declaration in migrations.items():
+                        if column not in event_columns:
+                            self._conn.execute(f"ALTER TABLE events ADD COLUMN {column} {declaration}")
+                            upgraded_events = True
+                    has_existing_events = self._conn.execute(
+                        "SELECT 1 FROM events LIMIT 1"
+                    ).fetchone() is not None
+                    if upgraded_events or has_existing_events:
+                        legacy_rows = self._conn.execute("SELECT * FROM events").fetchall()
+                        for row in legacy_rows:
+                            raw = dict(row)
+                            raw["detail"] = json.loads(raw.pop("detail_json"))
+                            raw["tags"] = json.loads(raw.pop("tags_json") or "[]")
+                            raw.pop("id", None)
+                            raw.pop("occurred_ts", None)
+                            raw.pop("payload_hash", None)
+                            raw.pop("created_at", None)
+                            event = EventIn.model_validate(raw)
+                            created_at = datetime.fromisoformat(row["created_at"])
+                            event = govern_event(event, now=created_at)
+                            occurred_iso, occurred_ts = _normalize_occurred_at(event.occurred_at)
+                            self._conn.execute(
+                                """UPDATE events SET occurred_at=?,occurred_ts=?,summary=?,detail_json=?,
+                                   privacy_level=?,retention_class=?,expires_at=?,tags_json=?,correlation_id=?,
+                                   cause_event_id=?,hop_count=?,payload_hash=? WHERE id=?""",
+                                (occurred_iso, occurred_ts, event.summary,
+                                 json.dumps(event.detail, ensure_ascii=False, separators=(",", ":")),
+                                 event.privacy_level, event.retention_class,
+                                 event.expires_at.isoformat() if event.expires_at else None,
+                                 json.dumps(event.tags, ensure_ascii=False), event.correlation_id,
+                                 event.cause_event_id, event.hop_count, _compute_payload_hash(event, occurred_iso), row["id"]),
+                            )
+                    self._insert_schema_migration(2, "event_governance_fields")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(12):
+                    self._conn.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS events_fts
+                        USING fts5(summary, content='events', content_rowid='id', tokenize='trigram')""")
+                    self._conn.execute("""CREATE TRIGGER IF NOT EXISTS events_fts_ai AFTER INSERT ON events BEGIN
+                        INSERT INTO events_fts(rowid,summary) VALUES(new.id,new.summary); END""")
+                    self._conn.execute("""CREATE TRIGGER IF NOT EXISTS events_fts_ad AFTER DELETE ON events BEGIN
+                        INSERT INTO events_fts(events_fts,rowid,summary) VALUES('delete',old.id,old.summary); END""")
+                    self._conn.execute("""CREATE TRIGGER IF NOT EXISTS events_fts_au AFTER UPDATE OF summary ON events BEGIN
+                        INSERT INTO events_fts(events_fts,rowid,summary) VALUES('delete',old.id,old.summary);
+                        INSERT INTO events_fts(rowid,summary) VALUES(new.id,new.summary); END""")
+                    self._conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
+                    self._insert_schema_migration(12, "event_summary_fts5_trigram")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(11):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS external_mcp_audit (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, server_name TEXT NOT NULL,
+                        tool_name TEXT NOT NULL, operation_id TEXT, status TEXT NOT NULL,
+                        request_hash TEXT NOT NULL, error_message TEXT, created_at TEXT NOT NULL
+                    )""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_external_mcp_audit_recent ON external_mcp_audit(created_at DESC,id DESC)")
+                    self._insert_schema_migration(11, "external_mcp_audit")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(4):
+                    delivery_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(deliveries)")}
+                    if "lease_until" not in delivery_columns:
+                        self._conn.execute("ALTER TABLE deliveries ADD COLUMN lease_until TEXT")
+                    if "lease_token" not in delivery_columns:
+                        self._conn.execute("ALTER TABLE deliveries ADD COLUMN lease_token TEXT")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_deliveries_lease ON deliveries(status, lease_until)")
+                    self._insert_schema_migration(4, "delivery_leases")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(7):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS digest_batches (
+                        digest_key TEXT PRIMARY KEY, target_type TEXT NOT NULL, target_name TEXT NOT NULL,
+                        window_seconds INTEGER NOT NULL, window_start TEXT NOT NULL, window_end TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                        next_retry_at TEXT, lease_until TEXT, lease_token TEXT, last_error TEXT,
+                        created_at TEXT NOT NULL,
+                        UNIQUE(target_type,target_name,window_seconds,window_start)
+                    )""")
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS digest_items (
+                        digest_key TEXT NOT NULL REFERENCES digest_batches(digest_key) ON DELETE CASCADE,
+                        event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                        PRIMARY KEY(digest_key,event_id)
+                    )""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_digest_batches_due ON digest_batches(status,window_end,next_retry_at)")
+                    self._insert_schema_migration(7, "persistent_digest_buffer")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(8):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS operation_resolutions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        operation_id TEXT NOT NULL,
+                        actor TEXT NOT NULL,
+                        decision TEXT NOT NULL,
+                        evidence TEXT NOT NULL,
+                        retry_operation_id TEXT,
+                        created_at TEXT NOT NULL
+                    )""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_resolutions_id ON operation_resolutions(operation_id,id DESC)")
+                    self._insert_schema_migration(8, "operation_verification_resolution")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(9):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS ai_request_budgets (
+                        alias TEXT NOT NULL, app_name TEXT NOT NULL, task_id TEXT NOT NULL DEFAULT '',
+                        window_start TEXT NOT NULL, request_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY(alias, app_name, task_id, window_start)
+                    )""")
+                    self._insert_schema_migration(9, "persistent_ai_request_budgets")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(3):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+                            kind TEXT NOT NULL, action TEXT NOT NULL, interval_seconds INTEGER,
+                            run_at TEXT, payload_json TEXT NOT NULL DEFAULT '{}',
+                            enabled INTEGER NOT NULL DEFAULT 1, next_run_at TEXT NOT NULL,
+                            last_run_at TEXT, last_error TEXT, created_at TEXT NOT NULL
+                        )""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at)")
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS rule_state (
+                            rule_name TEXT NOT NULL, fingerprint TEXT NOT NULL, last_fired_at TEXT NOT NULL,
+                            PRIMARY KEY(rule_name, fingerprint)
+                        )""")
+                    self._insert_schema_migration(3, "persistent_scheduling")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(5):
+                    self.snapshot_store
+                    self._insert_schema_migration(5, "entity_snapshots")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(6):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS inbound_webhook_replays (
+                        replay_key TEXT PRIMARY KEY,
+                        expires_at REAL NOT NULL,
+                        created_at TEXT NOT NULL
+                    )""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_webhook_replays_expiry ON inbound_webhook_replays(expires_at)")
+                    self._insert_schema_migration(6, "inbound_webhook_replay_guard")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._schema_migration_applied(10):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS admin_config_revisions (
+                        revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        config_json TEXT NOT NULL,
+                        actor TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        based_on_revision INTEGER,
+                        created_at TEXT NOT NULL
+                    )""")
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS admin_active_config (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        revision_id INTEGER NOT NULL REFERENCES admin_config_revisions(revision_id)
+                    )""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_admin_config_revisions_created ON admin_config_revisions(created_at DESC,revision_id DESC)")
+                    self._insert_schema_migration(10, "admin_runtime_config_history")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def _schema_migration_applied(self, version: int) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE version=?", (version,)
+        ).fetchone() is not None
+
+    def _insert_schema_migration(self, version: int, name: str) -> None:
+        self._conn.execute(
+            "INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)",
+            (version, name, _utc_now_iso()),
+        )
+
+    def _record_schema_migration(self, version: int, name: str) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._schema_migration_applied(version):
+                self._insert_schema_migration(version, name)
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def get_active_admin_config(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("""SELECT r.revision_id,r.config_json,r.actor,r.action,
+                r.based_on_revision,r.created_at FROM admin_active_config a
+                JOIN admin_config_revisions r ON r.revision_id=a.revision_id
+                WHERE a.singleton=1""").fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["settings"] = json.loads(result.pop("config_json"))
+        return result
+
+    def list_admin_config_revisions(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("""SELECT revision_id,actor,action,based_on_revision,created_at
+                FROM admin_config_revisions ORDER BY revision_id DESC LIMIT ?""", (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_admin_config_revision(self, revision_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT config_json FROM admin_config_revisions WHERE revision_id=?", (revision_id,)).fetchone()
+        return json.loads(row[0]) if row is not None else None
+
+    def get_admin_config_revision_record(self, revision_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("""SELECT revision_id,config_json,actor,action,
+                based_on_revision,created_at FROM admin_config_revisions WHERE revision_id=?""",
+                (revision_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["settings"] = json.loads(result.pop("config_json"))
+        return result
+
+    def save_admin_config_revision(
+        self, config: dict[str, Any], *, actor: str, action: str = "update",
+        based_on_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist an allowlisted, non-secret runtime config revision and audit it."""
+        now = _utc_now_iso()
+        raw = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = self._conn.execute("""INSERT INTO admin_config_revisions
+                    (config_json,actor,action,based_on_revision,created_at) VALUES(?,?,?,?,?)""",
+                    (raw, actor, action, based_on_revision, now))
+                revision_id = cursor.lastrowid
+                self._conn.execute("""INSERT INTO admin_active_config(singleton,revision_id) VALUES(1,?)
+                    ON CONFLICT(singleton) DO UPDATE SET revision_id=excluded.revision_id""", (revision_id,))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return {"revision_id": revision_id, "settings": config, "actor": actor,
+                "action": action, "based_on_revision": based_on_revision, "created_at": now}
 
     def _insert_event_in_tx(
         self,
@@ -350,6 +609,35 @@ class Database:
         now_iso: str,
     ) -> tuple[EventOut, bool, int]:
         event = govern_event(event, now=datetime.fromisoformat(now_iso))
+        descriptor = self._snapshot_descriptor(event)
+        if descriptor is not None:
+            entity_type, entity_id, version, payload = descriptor
+            snapshot = self.snapshot_store.upsert(
+                event.source, entity_type, entity_id, payload,
+                source_version=version, updated_at=now_iso,
+                privacy_level=event.privacy_level,
+            )
+            if snapshot.status in {"stale", "unchanged"}:
+                existing = self._existing_snapshot_event(event, snapshot)
+                if existing is not None:
+                    return existing, False, 0
+                occurred_iso, occurred_ts = _normalize_occurred_at(event.occurred_at)
+                return EventOut(
+                    id=0, source=event.source,
+                    source_event_id=f"snapshot:{entity_type}:{entity_id}:{snapshot.revision}"[:256],
+                    event_type=event.event_type, occurred_at=occurred_iso, occurred_ts=occurred_ts,
+                    summary=event.summary, level=event.level, visibility=event.visibility,
+                    detail=event.detail, privacy_level=event.privacy_level,
+                    retention_class=event.retention_class,
+                    expires_at=event.expires_at.isoformat() if event.expires_at else None,
+                    tags=event.tags, correlation_id=event.correlation_id,
+                    cause_event_id=event.cause_event_id, hop_count=event.hop_count,
+                    schema_version=event.schema_version, created_at=now_iso,
+                ), False, 0
+            event = event.model_copy(update={
+                "source_event_id": f"snapshot:{entity_type}:{entity_id}:{snapshot.revision}"[:256],
+                "detail": payload,
+            })
         occurred_iso, occurred_ts = _normalize_occurred_at(event.occurred_at)
         payload_hash = _compute_payload_hash(event, occurred_iso)
         detail_json = json.dumps(event.detail, ensure_ascii=False, separators=(",", ":"))
@@ -401,6 +689,22 @@ class Database:
 
         deliveries_created = 0
         for rule in matched_rules:
+            if getattr(rule, "mode", "instant") == "digest":
+                window_seconds = rule.digest_window_seconds
+                now_dt = datetime.fromisoformat(now_iso).astimezone(timezone.utc)
+                bucket = int(now_dt.timestamp()) // window_seconds * window_seconds
+                window_start = datetime.fromtimestamp(bucket, timezone.utc).isoformat()
+                window_end = datetime.fromtimestamp(bucket + window_seconds, timezone.utc).isoformat()
+                digest_key = hashlib.sha256(
+                    f"{rule.target_type}|{rule.target_name}|{window_seconds}|{window_start}".encode()
+                ).hexdigest()
+                self._conn.execute("""INSERT INTO digest_batches(
+                    digest_key,target_type,target_name,window_seconds,window_start,window_end,created_at)
+                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(target_type,target_name,window_seconds,window_start) DO NOTHING""",
+                    (digest_key,rule.target_type,rule.target_name,window_seconds,window_start,window_end,now_iso))
+                self._conn.execute("""INSERT OR IGNORE INTO digest_items(digest_key,event_id) VALUES(?,?)""",
+                                   (digest_key,event_id))
+                continue
             delivery_key = f"{event_id}:{rule.name}"
             self._conn.execute(
                 """
@@ -425,6 +729,144 @@ class Database:
             (event_id,),
         ).fetchone()
         return _row_to_event(row), True, deliveries_created
+
+    def claim_due_digest_batches(self, now_iso: str | None = None, limit: int = 20,
+                                 lease_seconds: int = 60) -> list[dict[str, Any]]:
+        now = datetime.fromisoformat(now_iso) if now_iso else datetime.now(timezone.utc)
+        cutoff = now.isoformat()
+        lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
+        claimed: list[dict[str, Any]] = []
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute("""SELECT * FROM digest_batches WHERE
+                    (status='pending' AND window_end<=? AND (next_retry_at IS NULL OR next_retry_at<=?))
+                    OR (status='sending' AND lease_until<=?) ORDER BY window_end LIMIT ?""",
+                    (cutoff,cutoff,cutoff,limit)).fetchall()
+                for row in rows:
+                    token = uuid.uuid4().hex
+                    self._conn.execute("UPDATE digest_batches SET status='sending',lease_until=?,lease_token=? WHERE digest_key=?",
+                                       (lease_until,token,row["digest_key"]))
+                    events = self._conn.execute("""SELECT e.* FROM events e JOIN digest_items i ON i.event_id=e.id
+                        WHERE i.digest_key=? ORDER BY e.occurred_ts,e.id""", (row["digest_key"],)).fetchall()
+                    claimed.append({**dict(row),"lease_token":token,"events":[_row_to_event(item) for item in events]})
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return claimed
+
+    def finish_digest_batch(self, digest_key: str, lease_token: str, *, status: str,
+                            attempts: int, next_retry_at: str | None = None,
+                            last_error: str | None = None) -> bool:
+        if status not in {"sent", "pending", "failed"}:
+            raise ValueError("invalid digest batch status")
+        with self._lock:
+            cur = self._conn.execute("""UPDATE digest_batches SET status=?,attempts=?,next_retry_at=?,
+                last_error=?,lease_until=NULL,lease_token=NULL WHERE digest_key=? AND status='sending' AND lease_token=?""",
+                (status,attempts,next_retry_at,last_error,digest_key,lease_token))
+            return cur.rowcount == 1
+
+    @staticmethod
+    def _snapshot_descriptor(event: EventIn) -> tuple[str, str, str | None, dict[str, Any]] | None:
+        detail = event.detail
+        if event.source == "helloman" and event.event_type == "helloman.quest":
+            entity_id = detail.get("id") or detail.get("quest_id")
+            if entity_id is not None:
+                return "quest", str(entity_id), str(detail.get("updated_at") or detail.get("created_at") or "") or None, detail
+        if event.source == "stock-web" and event.event_type in {"stock.brief", "stock.daily_brief"}:
+            day = detail.get("trading_date") or detail.get("date") or event.occurred_at.date().isoformat()
+            brief_type = detail.get("brief_type") or detail.get("type") or "daily"
+            entity_id = f"{day}:{brief_type}"
+            return "stock_brief", entity_id, str(detail.get("updated_at") or detail.get("revision") or "") or None, detail
+        return None
+
+    def _existing_snapshot_event(self, event: EventIn, snapshot: SnapshotResult) -> EventOut | None:
+        row = self._conn.execute(
+            "SELECT * FROM events WHERE source=? AND source_event_id=?",
+            (event.source, f"snapshot:{snapshot.entity_type}:{snapshot.entity_id}:{snapshot.revision}"[:256]),
+        ).fetchone()
+        return _row_to_event(row) if row is not None else None
+
+    def query_snapshots(self, **kwargs: Any) -> dict[str, Any]:
+        return self.snapshot_store.list(**kwargs)
+
+    def query_related_events(
+        self, *, allowed_sources: frozenset[str], allowed_privacy_levels: frozenset[str],
+        zone: ZoneInfo, correlation_id: str | None = None, cause_event_id: str | None = None,
+        entity_type: str | None = None, entity_id: str | None = None,
+        date_from: date | None = None, date_to: date | None = None,
+        limit: int = 50, offset: int = 0,
+    ) -> dict[str, Any]:
+        clauses = ["(expires_at IS NULL OR expires_at > ?)"]
+        params: list[Any] = [_utc_now_iso()]
+        if "*" not in allowed_sources:
+            if not allowed_sources:
+                return {"items": [], "total": 0, "limit": limit, "offset": offset,
+                        "has_more": False, "next_offset": None}
+            clauses.append(f"source IN ({','.join('?' for _ in allowed_sources)})")
+            params.extend(sorted(allowed_sources))
+        if not allowed_privacy_levels:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset,
+                    "has_more": False, "next_offset": None}
+        clauses.append(f"privacy_level IN ({','.join('?' for _ in allowed_privacy_levels)})")
+        params.extend(sorted(allowed_privacy_levels))
+        correlation_filters = []
+        if correlation_id is not None:
+            correlation_filters.append("correlation_id=?")
+            params.append(correlation_id)
+        if cause_event_id is not None:
+            correlation_filters.append("cause_event_id=?")
+            params.append(cause_event_id)
+        if correlation_filters:
+            clauses.append("(" + " OR ".join(correlation_filters) + ")")
+        if entity_type is not None:
+            clauses.append("(event_type=? OR json_extract(detail_json,'$.entity_type')=?)")
+            params.extend((entity_type, entity_type))
+        if entity_id is not None:
+            clauses.append("(json_extract(detail_json,'$.id')=? OR json_extract(detail_json,'$.entity_id')=? OR json_extract(detail_json,'$.quest_id')=? OR json_extract(detail_json,'$.uid')=? OR json_extract(detail_json,'$.ticker')=? OR json_extract(detail_json,'$.symbol')=?)")
+            params.extend([entity_id] * 6)
+        start_ts, end_ts = _date_bounds_to_ts(date_from, date_to, zone)
+        if start_ts is not None:
+            clauses.append("occurred_ts>=?")
+            params.append(start_ts)
+        if end_ts is not None:
+            clauses.append("occurred_ts<=?")
+            params.append(end_ts)
+        where = " AND ".join(clauses)
+        with self._lock:
+            total = self._conn.execute(f"SELECT COUNT(*) FROM events WHERE {where}", params).fetchone()[0]
+            rows = self._conn.execute(f"SELECT * FROM events WHERE {where} ORDER BY occurred_ts DESC,id DESC LIMIT ? OFFSET ?",
+                                      (*params, limit, offset)).fetchall()
+        items = [_row_to_event(row) for row in rows]
+        has_more = offset + len(items) < total
+        return {"items": items, "total": total, "limit": limit, "offset": offset,
+                "has_more": has_more, "next_offset": offset + len(items) if has_more else None}
+
+    def aggregate_event_volume(
+        self, *, allowed_sources: frozenset[str], allowed_privacy_levels: frozenset[str],
+        zone: ZoneInfo, grain: str = "day", source: str | None = None,
+        date_from: date | None = None, date_to: date | None = None,
+    ) -> dict[str, Any]:
+        """Count events in explicit local-time hour/day buckets, without inferring JSON metrics."""
+        if grain not in {"hour", "day"}:
+            raise ValueError("grain must be 'hour' or 'day'")
+        where, params, empty = self._build_where(
+            allowed_sources, source, None, None, date_from, date_to, zone, allowed_privacy_levels,
+        )
+        if empty:
+            return {"timezone": zone.key, "grain": grain, "total": 0, "buckets": []}
+        with self._lock:
+            rows = self._conn.execute(f"SELECT occurred_ts,source FROM events WHERE {where}", params).fetchall()
+        counts: dict[tuple[str, str], int] = {}
+        for row in rows:
+            moment = datetime.fromtimestamp(row["occurred_ts"], tz=zone)
+            bucket = moment.replace(minute=0, second=0, microsecond=0) if grain == "hour" else moment.replace(hour=0, minute=0, second=0, microsecond=0)
+            key = (bucket.isoformat(), row["source"])
+            counts[key] = counts.get(key, 0) + 1
+        buckets = [{"bucket": key[0], "source": key[1], "count": count}
+                   for key, count in sorted(counts.items())]
+        return {"timezone": zone.key, "grain": grain, "total": len(rows), "buckets": buckets}
 
     def ingest_event(
         self,
@@ -454,6 +896,11 @@ class Database:
             ).fetchone()
         return _row_to_event(row) if row is not None else None
 
+    def get_delivery(self, delivery_id: int) -> DeliveryOut | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+        return _row_to_delivery(row) if row is not None else None
+
     def get_sync_cursor(self, source: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -479,7 +926,7 @@ class Database:
     ) -> dict[str, Any]:
         """Atomically save a batch of events and update sync_cursors in one transaction."""
         now_iso = _utc_now_iso()
-        last_success_at = now_iso if status == "ok" else None
+        last_success_at = now_iso if status in {"ok", "gap"} else None
         created_count = 0
         dedup_count = 0
         deliveries_created = 0
@@ -555,6 +1002,54 @@ class Database:
                 (cutoff, limit),
             ).fetchall()
         return [_row_to_delivery(r) for r in rows]
+
+    def claim_due_deliveries(self, now_iso: str | None = None, limit: int = 50,
+                             lease_seconds: int = 60) -> list[tuple[DeliveryOut, str]]:
+        """Atomically claim ready deliveries. Expired claims are recoverable after a crash."""
+        now = datetime.fromisoformat(now_iso) if now_iso else datetime.now(timezone.utc)
+        cutoff = now.isoformat()
+        lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
+        claimed: list[tuple[DeliveryOut, str]] = []
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute("""
+                    SELECT id FROM deliveries
+                    WHERE (status='pending' AND (next_retry_at IS NULL OR next_retry_at<=?))
+                       OR (status='delivering' AND lease_until<=?)
+                    ORDER BY id LIMIT ?
+                """, (cutoff, cutoff, limit)).fetchall()
+                for item in rows:
+                    token = uuid.uuid4().hex
+                    self._conn.execute("""UPDATE deliveries SET status='delivering', lease_until=?,
+                        lease_token=?, updated_at=? WHERE id=?""", (lease_until, token, cutoff, item["id"]))
+                    row = self._conn.execute("SELECT * FROM deliveries WHERE id=?", (item["id"],)).fetchone()
+                    claimed.append((_row_to_delivery(row), token))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return claimed
+
+    def finish_claimed_delivery(self, delivery_id: int, lease_token: str, *, attempts: int,
+                                status: str, next_retry_at: str | None = None,
+                                last_error: str | None = None) -> DeliveryOut | None:
+        if status not in {"sent", "pending", "failed"}:
+            raise ValueError("invalid delivery completion status")
+        now = _utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = self._conn.execute("""UPDATE deliveries SET status=?, attempts=?,
+                    next_retry_at=?, last_error=?, lease_until=NULL, lease_token=NULL, updated_at=?
+                    WHERE id=? AND status='delivering' AND lease_token=?""",
+                    (status, attempts, next_retry_at, last_error, now, delivery_id, lease_token)).rowcount
+                row = self._conn.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+                self._conn.execute("COMMIT")
+                return _row_to_delivery(row) if changed and row is not None else None
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def mark_delivery_sent(self, delivery_id: int, attempts: int) -> DeliveryOut | None:
         now_iso = _utc_now_iso()
@@ -790,6 +1285,50 @@ class Database:
             "next_offset": offset + len(items) if has_more else None,
         }
 
+    def search_events(
+        self,
+        query: str,
+        *,
+        allowed_sources: frozenset[str],
+        zone: ZoneInfo,
+        source: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        allowed_privacy_levels: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        """Search event summaries with FTS5 trigram matching and normal read filters."""
+        needle = query.strip()
+        if not 1 <= limit <= 200 or offset < 0:
+            raise ValueError("limit must be 1..200 and offset must be non-negative")
+        if len(needle) < 3:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset,
+                    "has_more": False, "next_offset": None, "minimum_query_length": 3}
+        where_sql, params, empty = self._build_where(
+            allowed_sources, source, None, None, date_from, date_to, zone,
+            allowed_privacy_levels,
+        )
+        if empty:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset,
+                    "has_more": False, "next_offset": None}
+        match_query = '"' + needle.replace('"', '""') + '"'
+        matching_ids = "id IN (SELECT rowid FROM events_fts WHERE summary MATCH ?)"
+        with self._lock:
+            total = self._conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE {where_sql} AND {matching_ids}",
+                [*params, match_query],
+            ).fetchone()[0]
+            rows = self._conn.execute(
+                f"SELECT * FROM events WHERE {where_sql} AND {matching_ids} "
+                "ORDER BY occurred_ts DESC,id DESC LIMIT ? OFFSET ?",
+                [*params, match_query, limit, offset],
+            ).fetchall()
+        items = [_row_to_event(row) for row in rows]
+        has_more = offset + len(items) < total
+        return {"items": items, "total": total, "limit": limit, "offset": offset,
+                "has_more": has_more, "next_offset": offset + len(items) if has_more else None}
+
     def summarize_events(
         self,
         *,
@@ -940,6 +1479,61 @@ class Database:
         with self._lock:
             return self._conn.execute("DELETE FROM scheduled_jobs WHERE name=?",(name,)).rowcount == 1
 
+    def reserve_ai_request_budget(
+        self, app_name: str, alias: str, task_id: str | None,
+        app_limit: int | None, task_limit: int | None, now: datetime | None = None,
+    ) -> bool:
+        """Atomically reserve a per-UTC-day app and optional task request budget."""
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        window_start = current.astimezone(timezone.utc).date().isoformat()
+        now_iso = current.astimezone(timezone.utc).isoformat()
+        task_key = str(task_id or "")[:256]
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    "SELECT task_id,request_count FROM ai_request_budgets WHERE alias=? AND app_name=? AND task_id IN (?, '') AND window_start=?",
+                    (alias, app_name, task_key, window_start),
+                ).fetchall()
+                counts = {row["task_id"]: row["request_count"] for row in rows}
+                if app_limit is not None and counts.get("", 0) >= app_limit:
+                    self._conn.execute("ROLLBACK")
+                    return False
+                if task_key and task_limit is not None and counts.get(task_key, 0) >= task_limit:
+                    self._conn.execute("ROLLBACK")
+                    return False
+                for key in ("", task_key) if task_key else ("",):
+                    self._conn.execute(
+                        """INSERT INTO ai_request_budgets(alias,app_name,task_id,window_start,request_count,updated_at)
+                           VALUES(?,?,?,?,1,?) ON CONFLICT(alias,app_name,task_id,window_start)
+                           DO UPDATE SET request_count=request_count+1,updated_at=excluded.updated_at""",
+                        (alias, app_name, key, window_start, now_iso),
+                    )
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def accept_once(self, replay_key: str, expires_at: float, now: float) -> bool:
+        """Atomically claim a webhook replay key until its verification window ends."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM inbound_webhook_replays WHERE expires_at<=?", (now,))
+                cursor = self._conn.execute(
+                    "INSERT OR IGNORE INTO inbound_webhook_replays(replay_key,expires_at,created_at) VALUES(?,?,?)",
+                    (replay_key, expires_at, _utc_now_iso()),
+                )
+                accepted = cursor.rowcount == 1
+                self._conn.execute("COMMIT")
+                return accepted
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def rule_recently_fired(self, name: str, fingerprint: str, cooldown_seconds: int, now: datetime | None=None) -> bool:
         now=now or datetime.now(timezone.utc)
         threshold=(now-timedelta(seconds=cooldown_seconds)).isoformat()
@@ -948,6 +1542,27 @@ class Database:
             if row and row["last_fired_at"] >= threshold: return True
             self._conn.execute("INSERT INTO rule_state VALUES(?,?,?) ON CONFLICT(rule_name,fingerprint) DO UPDATE SET last_fired_at=excluded.last_fired_at",(name,fingerprint,now.isoformat()))
             return False
+
+    def rule_is_cooling(self, name: str, fingerprint: str, cooldown_seconds: int,
+                        now: datetime | None = None) -> bool:
+        """Read cooldown state without consuming it before event persistence."""
+        now = now or datetime.now(timezone.utc)
+        threshold = (now - timedelta(seconds=cooldown_seconds)).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_fired_at FROM rule_state WHERE rule_name=? AND fingerprint=?",
+                (name, fingerprint),
+            ).fetchone()
+        return bool(row and row["last_fired_at"] >= threshold)
+
+    def mark_rule_fired(self, name: str, fingerprint: str, now: datetime | None = None) -> None:
+        now = now or datetime.now(timezone.utc)
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO rule_state(rule_name,fingerprint,last_fired_at) VALUES(?,?,?)
+                   ON CONFLICT(rule_name,fingerprint) DO UPDATE SET last_fired_at=excluded.last_fired_at""",
+                (name, fingerprint, now.isoformat()),
+            )
 
     def prune_expired_events(self, now_iso: str | None=None, limit: int=1000) -> int:
         now_iso=now_iso or _utc_now_iso()
@@ -1154,6 +1769,41 @@ class Database:
             return None
         return self._row_to_operation(row)
 
+    def resolve_pending_operation(self, operation_id: str, *, decision: str, actor: str,
+                                  evidence: str) -> dict[str, Any] | None:
+        """Close an ambiguous external write and audit any safe retry handoff."""
+        if decision not in {"confirmed_succeeded", "confirmed_not_executed"}:
+            raise ValueError("unsupported verification decision")
+        now = _utc_now_iso()
+        retry_operation_id = uuid.uuid4().hex if decision == "confirmed_not_executed" else None
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM idempotent_operations WHERE operation_id=?", (operation_id,)
+                ).fetchone()
+                if row is None or row["status"] != "pending_verification":
+                    self._conn.execute("ROLLBACK")
+                    return None
+                result = json.loads(row["result_json"] or "{}")
+                result["status"] = "succeeded" if decision == "confirmed_succeeded" else "confirmed_not_executed"
+                result["verification"] = {"decision": decision, "evidence": evidence}
+                if retry_operation_id:
+                    result["retry_operation_id"] = retry_operation_id
+                new_status = "succeeded" if decision == "confirmed_succeeded" else "failed"
+                self._conn.execute("""UPDATE idempotent_operations SET status=?,result_json=?,error_message=?,updated_at=?
+                    WHERE operation_id=? AND status='pending_verification'""",
+                    (new_status, json.dumps(result, ensure_ascii=False), evidence, now, operation_id))
+                self._conn.execute("""INSERT INTO operation_resolutions
+                    (operation_id,actor,decision,evidence,retry_operation_id,created_at) VALUES(?,?,?,?,?,?)""",
+                    (operation_id, actor, decision, evidence, retry_operation_id, now))
+                self._conn.execute("COMMIT")
+                return {"operation_id": operation_id, "status": new_status,
+                        "retry_operation_id": retry_operation_id, "verification": result["verification"]}
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def list_idempotent_operations(
         self,
         *,
@@ -1202,6 +1852,25 @@ class Database:
             "error_message": row["error_message"],
             "created_at": row["created_at"],
         }
+
+    def record_external_mcp_audit(self, *, actor: str, server_name: str, tool_name: str,
+                                  operation_id: str | None, status: str,
+                                  request_hash: str, error_message: str | None = None) -> None:
+        with self._lock:
+            self._conn.execute("""INSERT INTO external_mcp_audit(
+                actor,server_name,tool_name,operation_id,status,request_hash,error_message,created_at)
+                VALUES(?,?,?,?,?,?,?,?)""",
+                (actor,server_name,tool_name,operation_id,status,request_hash,error_message,_utc_now_iso()))
+
+    def list_external_mcp_audit(self, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        if not 1 <= limit <= 200 or offset < 0:
+            raise ValueError("limit must be 1..200 and offset must be non-negative")
+        with self._lock:
+            total = self._conn.execute("SELECT COUNT(*) FROM external_mcp_audit").fetchone()[0]
+            rows = self._conn.execute("""SELECT id,actor,server_name,tool_name,operation_id,status,
+                request_hash,error_message,created_at FROM external_mcp_audit
+                ORDER BY id DESC LIMIT ? OFFSET ?""", (limit, offset)).fetchall()
+        return {"items": [dict(row) for row in rows], "total": total, "limit": limit, "offset": offset}
 
     def record_ai_usage(self, record: Any) -> dict[str, Any]:
         """Persist a single AI gateway usage/error log entry."""

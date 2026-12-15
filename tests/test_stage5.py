@@ -655,7 +655,8 @@ def test_access_logging_admin_backup_retention_prune_and_restore_across_restart(
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler)),
     )
     with TestClient(app2) as client2:
-        health = client2.get("/health").json()
+        assert client2.get("/health").json() == {"ok": True}
+        health = client2.get("/v1/admin/health", headers=_auth_headers("token-ops-admin")).json()
         assert health["events_total"] == 2
         assert health["pending_deliveries"] == 2
 
@@ -773,6 +774,7 @@ def test_stage5_full_e2e_implementation_plan_flow(tmp_path: Path) -> None:
                 alias="brief-default",
                 base_url="https://llm-e2e.example.invalid/v1",
                 model="gpt-4o-mini-e2e",
+                allowed_privacy_levels=["public", "internal", "personal"],
                 api_key="sk-e2e-secret",
                 timeout_seconds=10.0,
                 max_output_tokens=400,

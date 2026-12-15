@@ -34,6 +34,7 @@ def _make_stage2_settings(
                 allowed_write_sources=["stock-web"],
                 allowed_read_sources=["stock-web"],
                 scopes=["events:write", "events:read"],
+                allowed_event_fields=["*"],
             ),
             SourceCredential(
                 name="helloman-app",
@@ -41,6 +42,7 @@ def _make_stage2_settings(
                 allowed_write_sources=["helloman"],
                 allowed_read_sources=["helloman"],
                 scopes=["events:write", "events:read"],
+                allowed_event_fields=["*"],
             ),
             SourceCredential(
                 name="admin",
@@ -53,6 +55,7 @@ def _make_stage2_settings(
                     "deliveries:read",
                     "deliveries:write",
                 ],
+                allowed_event_fields=["*"],
             ),
         ],
         forward_rules=forward_rules
@@ -584,14 +587,27 @@ def test_rate_limit_backoff_schedule_and_manual_retry(tmp_path: Path) -> None:
         )
         assert conflict_pending.status_code == 409
 
-        # First process: 429 (Retry-After: 3) -> 503 -> 503 -> failed after max_attempts=3
+        # Each request is deferred to the next worker pass so a throttled target
+        # does not hold the coroutine while waiting for Retry-After.
         proc1 = client.post(
             "/v1/deliveries/process",
             headers={"Authorization": "Bearer token-admin"},
         )
         assert proc1.status_code == 200
-        assert proc1.json()["failed"] == 1
-        assert sleep_calls == [3.0, 2.0]
+        assert proc1.json()["failed"] == 0
+        assert proc1.json()["results"][0]["status"] == "pending"
+        assert sleep_calls == []
+
+        db.schedule_delivery_retry(
+            delivery_id, attempts=1, next_retry_at="2020-01-01T00:00:00+00:00", last_error="HTTP 429"
+        )
+        proc2 = client.post("/v1/deliveries/process", headers={"Authorization": "Bearer token-admin"})
+        assert proc2.json()["results"][0]["status"] == "pending"
+        db.schedule_delivery_retry(
+            delivery_id, attempts=2, next_retry_at="2020-01-01T00:00:00+00:00", last_error="HTTP 503"
+        )
+        proc3 = client.post("/v1/deliveries/process", headers={"Authorization": "Bearer token-admin"})
+        assert proc3.json()["failed"] == 1
 
         failed_list = client.get(
             "/v1/deliveries?status=failed",
@@ -616,7 +632,7 @@ def test_rate_limit_backoff_schedule_and_manual_retry(tmp_path: Path) -> None:
         assert manual_retry.json()["delivery"]["status"] == "pending"
         assert manual_retry.json()["delivery"]["next_retry_at"] is None
 
-        # Next process succeeds -> sent
+        # Manual retry succeeds -> sent
         proc2 = client.post(
             "/v1/deliveries/process",
             headers={"Authorization": "Bearer token-admin"},

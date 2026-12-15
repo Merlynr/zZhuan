@@ -81,6 +81,9 @@ token_env = "ZZHUAN_TOKEN_SIM_APP"
 allowed_write_sources = ["sim-app", "stock-web", "helloman"]
 allowed_read_sources = ["*"]
 scopes = ["events:write", "events:read", "deliveries:read", "deliveries:write", "mcp:write", "ai:use"]
+# Default read fields are metadata-only. Add narrowly scoped paths such as
+# "detail.status" only when this caller needs them.
+allowed_event_fields = ["id", "source", "source_event_id", "event_type", "occurred_at", "summary", "level"]
 
 # [[credentials]]
 # name = "ops-admin"
@@ -114,3 +117,23 @@ action = "tag"
 tags = ["review"]
 retention_class = "important"
 privacy_level = "personal"
+
+# HMAC signed inbound webhook. The route uses the configured source and only the
+# mapped fields. The signing key is read from the environment, never stored here.
+[[inbound_webhooks]]
+name = "monitor-alerts"
+source = "uptime-monitor"
+secret_env = "UPTIME_WEBHOOK_SECRET"
+max_skew_seconds = 300
+field_paths = { source_event_id = "id", event_type = "type", occurred_at = "created_at", summary = "message", level = "severity" }
+defaults = { privacy_level = "personal" }
+
+# External MCP servers are configured explicitly. Read and write tools must be
+# subsets of allowed_tools; write tools also require mcp:write and confirmation.
+# [[external_mcp_servers]]
+# name = "nowledge-mem"
+# url = "https://mem.example.invalid/mcp"
+# token_env = "NOWLEDGE_MEM_MCP_TOKEN"
+# allowed_tools = ["search_memories", "create_memory"]
+# read_tools = ["search_memories"]
+# write_tools = ["create_memory"]
