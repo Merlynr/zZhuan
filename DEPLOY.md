@@ -103,6 +103,8 @@ To update after pulling code or editing `config.local.toml` / `.env`:
 docker compose up -d --build
 ```
 
+> **Secrets & Key Hygiene:** AI and upstream integration secrets (LLM API keys, Nowledge Mem, external MCP, and Telegram bot tokens) can also be managed through the `/admin` UI write-only secret store (`admin_secrets` in `/data/zzhuan.db`) instead of `.env`. Immediately rotate any API keys or tokens that were ever pasted into web forms, chat/terminal logs, or screenshots.
+
 ---
 
 ## 4. Cloudflare Tunnel Setup & `/mcp` Verification
@@ -261,7 +263,7 @@ Check `docker compose logs --tail=100 zzhuan` for `stock-web-sync` errors and `/
 
 ## 6. SQLite Backup, Pruning, and Restore (`python -m zzhuan.backup`)
 
-The container persists SQLite at `/data/zzhuan.db` (WAL mode). Always use `zzhuan.backup` rather than copying `.db` files directly while the service is running.
+The container persists SQLite at `/data/zzhuan.db` (WAL mode), including `/admin` write-only secrets (`admin_secrets`). Always use `zzhuan.backup` rather than copying `.db` files directly while the service is running, store backup files with restricted permissions, and rotate any keys or tokens ever exposed in web forms or screenshots.
 
 ### 6.1 Integrity Check
 

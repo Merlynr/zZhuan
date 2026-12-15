@@ -22,8 +22,9 @@ COPY pyproject.toml IMPLEMENTATION_PLAN.md ./
 COPY uv.lock* ./
 COPY src/ ./src/
 
-RUN uv sync --no-dev \
-    && (/app/.venv/bin/python -c "import httpx" || uv pip install --python /app/.venv/bin/python "httpx>=0.28.0") \
+RUN uv sync --no-dev --no-cache \
+    && (/app/.venv/bin/python -c "import httpx" || uv pip install --no-cache --python /app/.venv/bin/python "httpx>=0.28.0") \
+    && rm -rf /root/.cache/uv \
     && mkdir -p /data
 
 EXPOSE 8000
