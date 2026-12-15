@@ -357,3 +357,112 @@ def test_admin_ai_api_key_write_only_secret_store(tmp_path: Path) -> None:
     assert settings.ai_models[0].resolved_api_key() == "sk-secret-value-123"
     assert settings.ai_models[0].allowed_privacy_levels == ["public", "internal", "personal"]
     db.close()
+
+
+def test_admin_write_only_tokens_storage_resolution_and_non_leakage(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from zzhuan.app import create_app
+    from zzhuan.config import SourceCredential
+
+    def _make_settings(db_path: Path) -> Settings:
+        return Settings(
+            db_path=str(db_path),
+            credentials=[
+                SourceCredential(
+                    name="operator",
+                    token="admin-token",
+                    allowed_write_sources=["*"],
+                    allowed_read_sources=["*"],
+                    scopes=["admin:manage", "events:read", "events:write"],
+                )
+            ],
+        )
+
+    db_path = tmp_path / "hub.db"
+    headers = {"Authorization": "Bearer admin-token"}
+    secrets = ("nmem-secret-123", "mcp-secret-456", "tg-secret-789")
+    payload = {
+        "nowledge_mem": {
+            "base_url": "https://nm.example.invalid",
+            "token": secrets[0],
+        },
+        "external_mcp_servers": [
+            {
+                "name": "nm-mcp",
+                "url": "https://mcp.example.invalid/mcp",
+                "token": secrets[1],
+                "allowed_tools": ["memory_search"],
+            }
+        ],
+        "telegram_bots": [
+            {
+                "alias": "ops-bot",
+                "token": secrets[2],
+                "chat_id": "123456",
+            }
+        ],
+    }
+
+    settings = _make_settings(db_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        put_resp = client.put("/v1/admin/config", headers=headers, json=payload)
+        assert put_resp.status_code == 200, put_resp.text
+        put_data = put_resp.json()
+        assert put_data["nowledge_mem_has_token"] is True
+        assert put_data["external_mcp_secret_names"] == ["nm-mcp"]
+        assert put_data["telegram_bot_secret_aliases"] == ["ops-bot"]
+        assert "token" not in put_data["settings"]["nowledge_mem"]
+        assert "token" not in put_data["settings"]["external_mcp_servers"][0]
+        assert "token" not in put_data["settings"]["telegram_bots"][0]
+
+        get_resp = client.get("/v1/admin/config", headers=headers)
+        assert get_resp.status_code == 200
+        get_data = get_resp.json()
+        assert get_data["nowledge_mem_has_token"] is True
+        assert get_data["external_mcp_secret_names"] == ["nm-mcp"]
+        assert get_data["telegram_bot_secret_aliases"] == ["ops-bot"]
+
+        rev_resp = client.get(f"/v1/admin/config/revisions/{put_data['revision_id']}", headers=headers)
+        assert rev_resp.status_code == 200
+
+        for body_text in (put_resp.text, get_resp.text, rev_resp.text):
+            for secret in secrets:
+                assert secret not in body_text
+
+        assert settings.nowledge_mem.resolved_token() == secrets[0]
+        assert settings.external_mcp_servers[0].resolved_token() == secrets[1]
+        assert settings.telegram_bots[0].resolved_token() == secrets[2]
+        assert app.state.nowledge_client.resolved_token() == secrets[0]
+        assert app.state.external_mcp_proxy.servers["nm-mcp"].resolved_token() == secrets[1]
+        assert app.state.telegram_sender_factory().targets["ops-bot"].resolved_token() == secrets[2]
+
+        # Updating without tokens keeps existing secrets intact.
+        update_without_tokens = {
+            "nowledge_mem": {"base_url": "https://nm.example.invalid"},
+            "external_mcp_servers": [
+                {"name": "nm-mcp", "url": "https://mcp.example.invalid/mcp", "allowed_tools": ["memory_search"]}
+            ],
+            "telegram_bots": [{"alias": "ops-bot", "chat_id": "123456"}],
+        }
+        put2_resp = client.put("/v1/admin/config", headers=headers, json=update_without_tokens)
+        assert put2_resp.status_code == 200
+        assert put2_resp.json()["nowledge_mem_has_token"] is True
+        assert put2_resp.json()["external_mcp_secret_names"] == ["nm-mcp"]
+        assert put2_resp.json()["telegram_bot_secret_aliases"] == ["ops-bot"]
+
+    # Restart restores secrets from admin_secrets without leaking them in GET /v1/admin/config.
+    restarted_settings = _make_settings(db_path)
+    restarted_app = create_app(restarted_settings)
+    with TestClient(restarted_app) as restarted:
+        current = restarted.get("/v1/admin/config", headers=headers)
+        assert current.status_code == 200
+        assert current.json()["nowledge_mem_has_token"] is True
+        assert current.json()["external_mcp_secret_names"] == ["nm-mcp"]
+        assert current.json()["telegram_bot_secret_aliases"] == ["ops-bot"]
+        for secret in secrets:
+            assert secret not in current.text
+        assert restarted_settings.nowledge_mem.resolved_token() == secrets[0]
+        assert restarted_settings.external_mcp_servers[0].resolved_token() == secrets[1]
+        assert restarted_settings.telegram_bots[0].resolved_token() == secrets[2]

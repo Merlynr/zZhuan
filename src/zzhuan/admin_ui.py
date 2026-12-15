@@ -348,7 +348,10 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card2)
       <div class="card">
         <div class="card-h">
           <h2 class="card-title">凭据权限矩阵 &amp; 周期复盘</h2>
-          <button onclick="loadWeeklyReport()">生成本周复盘</button>
+          <div class="row">
+            <button onclick="loadWeeklyReport(false)">生成本周复盘</button>
+            <button class="btn-primary" onclick="loadWeeklyReport(true)">AI 深度复盘</button>
+          </div>
         </div>
         <div id="credsBox" class="scroll-x" style="margin-bottom:.75rem"></div>
         <pre id="weeklyBox" class="scroll-y" style="max-height:240px">点击“生成本周复盘”调用 /v1/reports/weekly</pre>
@@ -374,7 +377,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card2)
 
 <script>
 const $ = id => document.getElementById(id);
-let STATE = { overview: null, health: null, config: null, aiSecretAliases: [], aiApiKeys: {}, liveTimer: null, autoTimer: null, activeTab: 'overview', refreshBusy: false };
+let STATE = { overview: null, health: null, config: null, aiSecretAliases: [], aiApiKeys: {}, nowledgeHasToken: false, nowledgeToken: '', extMcpSecretNames: [], extMcpTokens: {}, botSecretAliases: [], botTokens: {}, liveTimer: null, autoTimer: null, activeTab: 'overview', refreshBusy: false };
 
 function toast(msg, isErr=false) {
   const el = $('toast');
@@ -678,7 +681,10 @@ function renderVisualConfig() {
     </div>
     <div class="list-item">
       <div class="row" style="justify-content:space-between;margin-bottom:.35rem">
-        <b class="mono">Nowledge Mem</b>
+        <div class="row">
+          <b class="mono">Nowledge Mem</b>
+          <span class="pill ${(Boolean(STATE.nowledgeHasToken)||Boolean(STATE.nowledgeToken))?'ok':'warn'}">${(Boolean(STATE.nowledgeHasToken)||Boolean(STATE.nowledgeToken))?'已配置':'未配置'}</span>
+        </div>
         <label class="row mono" style="font-size:.76rem"><input type="checkbox" ${s.nowledge_mem.sync_enabled!==false?'checked':''} onchange="STATE.config.nowledge_mem.sync_enabled=this.checked;syncJsonFromVisual()"> 定时同步</label>
       </div>
       <div class="row" style="margin-bottom:.35rem">
@@ -688,7 +694,8 @@ function renderVisualConfig() {
         <label class="mono muted">超时(s) <input type="number" min="1" step="1" value="${s.nowledge_mem.timeout_seconds??10}" onchange="STATE.config.nowledge_mem.timeout_seconds=Number(this.value);syncJsonFromVisual()" style="width:4.5rem"></label>
       </div>
       <div class="row" style="margin-bottom:.35rem">
-        <input value="${esc(s.nowledge_mem.token_env||'')}" onchange="STATE.config.nowledge_mem.token_env=this.value||null;syncJsonFromVisual()" placeholder="token_env (如 NOWLEDGE_MEM_TOKEN)" style="flex:1">
+        <input type="password" value="${esc(STATE.nowledgeToken||'')}" onchange="STATE.nowledgeToken=this.value.trim();renderVisualConfig()" placeholder="token (留空保持不变，直接填密钥无需改 .env)" style="flex:1;min-width:12rem">
+        <input value="${esc(s.nowledge_mem.token_env||'')}" onchange="STATE.config.nowledge_mem.token_env=this.value||null;syncJsonFromVisual()" placeholder="token_env (如 NOWLEDGE_MEM_TOKEN)" style="flex:1;min-width:10rem">
         <label class="mono muted">最低重要度 <input type="number" min="0" max="1" step="0.1" value="${s.nowledge_mem.min_importance??0}" onchange="STATE.config.nowledge_mem.min_importance=Number(this.value);syncJsonFromVisual()" style="width:4.5rem"></label>
         <label class="mono muted">推送阈值 <input type="number" min="0" max="1" step="0.1" value="${s.nowledge_mem.push_min_importance??0.7}" onchange="STATE.config.nowledge_mem.push_min_importance=Number(this.value);syncJsonFromVisual()" style="width:4.5rem"></label>
       </div>
@@ -718,10 +725,13 @@ function renderVisualConfig() {
       </div>
     </div>`).join('') || '<div class="muted mono">暂无 Webhook 目标</div>';
 
-  $('botsEditorBox').innerHTML = (s.telegram_bots || []).map((b, i) => `
+  $('botsEditorBox').innerHTML = (s.telegram_bots || []).map((b, i) => {
+    const hasTok = (STATE.botSecretAliases || []).includes(b.alias) || Boolean(STATE.botTokens[b.alias]);
+    return `
     <div class="list-item">
       <div class="row" style="margin-bottom:.35rem">
-        <input value="${esc(b.alias)}" onchange="STATE.config.telegram_bots[${i}].alias=this.value;syncJsonFromVisual()" placeholder="alias" style="width:8rem">
+        <span class="pill ${hasTok?'ok':'warn'}">${hasTok?'已配置':'未配置'}</span>
+        <input value="${esc(b.alias)}" onchange="STATE.config.telegram_bots[${i}].alias=this.value;renderVisualConfig();syncJsonFromVisual()" placeholder="alias" style="width:8rem">
         <input value="${esc(b.chat_id)}" onchange="STATE.config.telegram_bots[${i}].chat_id=this.value;syncJsonFromVisual()" placeholder="chat_id" style="flex:1">
         <input type="number" value="${b.topic_id??''}" onchange="STATE.config.telegram_bots[${i}].topic_id=this.value?Number(this.value):null;syncJsonFromVisual()" placeholder="topic_id" style="width:6rem">
         <select onchange="STATE.config.telegram_bots[${i}].max_privacy_level=this.value;syncJsonFromVisual()">
@@ -730,9 +740,11 @@ function renderVisualConfig() {
         <button class="btn-err" onclick="STATE.config.telegram_bots.splice(${i},1);renderVisualConfig();syncJsonFromVisual()">删除</button>
       </div>
       <div class="row">
-        <input value="${esc(b.token_env||'')}" onchange="STATE.config.telegram_bots[${i}].token_env=this.value||null;syncJsonFromVisual()" placeholder="token_env (如 TELEGRAM_BOT_TOKEN_OPS)" style="flex:1">
+        <input type="password" value="${esc(STATE.botTokens[b.alias]||'')}" onchange="STATE.botTokens[STATE.config.telegram_bots[${i}].alias]=this.value.trim();renderVisualConfig()" placeholder="token (留空保持不变，直接填密钥无需改 .env)" style="flex:1;min-width:12rem">
+        <input value="${esc(b.token_env||'')}" onchange="STATE.config.telegram_bots[${i}].token_env=this.value||null;syncJsonFromVisual()" placeholder="token_env (如 TELEGRAM_BOT_TOKEN_OPS)" style="flex:1;min-width:10rem">
       </div>
-    </div>`).join('') || '<div class="muted mono">暂无 Telegram Bot</div>';
+    </div>`;
+  }).join('') || '<div class="muted mono">暂无 Telegram Bot</div>';
 
   $('modelsEditorBox').innerHTML = (s.ai_models || []).map((m, i) => {
     const hasKey = (STATE.aiSecretAliases || []).includes(m.alias) || Boolean(STATE.aiApiKeys[m.alias]);
@@ -767,10 +779,13 @@ function renderVisualConfig() {
     </div>`;
   }).join('') || '<div class="muted mono">暂无 AI 模型别名</div>';
 
-  $('extMcpEditorBox').innerHTML = (s.external_mcp_servers || []).map((x, i) => `
+  $('extMcpEditorBox').innerHTML = (s.external_mcp_servers || []).map((x, i) => {
+    const hasTok = (STATE.extMcpSecretNames || []).includes(x.name) || Boolean(STATE.extMcpTokens[x.name]);
+    return `
     <div class="list-item">
       <div class="row" style="margin-bottom:.35rem">
-        <input value="${esc(x.name)}" onchange="STATE.config.external_mcp_servers[${i}].name=this.value;syncJsonFromVisual()" placeholder="name" style="width:8rem">
+        <span class="pill ${hasTok?'ok':'warn'}">${hasTok?'已配置':'未配置'}</span>
+        <input value="${esc(x.name)}" onchange="STATE.config.external_mcp_servers[${i}].name=this.value;renderVisualConfig();syncJsonFromVisual()" placeholder="name" style="width:8rem">
         <input value="${esc(x.url)}" onchange="STATE.config.external_mcp_servers[${i}].url=this.value;syncJsonFromVisual()" placeholder="https://.../mcp" style="flex:1">
         <button class="btn-err" onclick="STATE.config.external_mcp_servers.splice(${i},1);renderVisualConfig();syncJsonFromVisual()">删除</button>
       </div>
@@ -780,9 +795,11 @@ function renderVisualConfig() {
         <input value="${esc((x.write_tools||[]).join(','))}" onchange="STATE.config.external_mcp_servers[${i}].write_tools=csv(this.value);syncJsonFromVisual()" placeholder="write_tools (逗号)" style="flex:1">
       </div>
       <div class="row">
-        <input value="${esc(x.token_env||'')}" onchange="STATE.config.external_mcp_servers[${i}].token_env=this.value||null;syncJsonFromVisual()" placeholder="token_env (如 EXTERNAL_MCP_TOKEN)" style="flex:1">
+        <input type="password" value="${esc(STATE.extMcpTokens[x.name]||'')}" onchange="STATE.extMcpTokens[STATE.config.external_mcp_servers[${i}].name]=this.value.trim();renderVisualConfig()" placeholder="token (留空保持不变，直接填密钥无需改 .env)" style="flex:1;min-width:12rem">
+        <input value="${esc(x.token_env||'')}" onchange="STATE.config.external_mcp_servers[${i}].token_env=this.value||null;syncJsonFromVisual()" placeholder="token_env (如 EXTERNAL_MCP_TOKEN)" style="flex:1;min-width:10rem">
       </div>
-    </div>`).join('') || '<div class="muted mono">暂无外部 MCP 服务</div>';
+    </div>`;
+  }).join('') || '<div class="muted mono">暂无外部 MCP 服务</div>';
 
   $('inboundWhEditorBox').innerHTML = (s.inbound_webhooks || []).map((w, i) => `
     <div class="list-item">
@@ -895,6 +912,9 @@ async function loadConfig() {
     const d = await api('/v1/admin/config');
     STATE.config = d.settings;
     STATE.aiSecretAliases = d.ai_model_secret_aliases || [];
+    STATE.nowledgeHasToken = Boolean(d.nowledge_mem_has_token);
+    STATE.extMcpSecretNames = d.external_mcp_secret_names || [];
+    STATE.botSecretAliases = d.telegram_bot_secret_aliases || [];
     $('runtimeConfig').value = JSON.stringify(d.settings, null, 2);
     renderVisualConfig();
     $('configHistory').textContent = JSON.stringify(d.history, null, 2);
@@ -916,8 +936,22 @@ async function saveConfig() {
       const k = STATE.aiApiKeys[m.alias];
       if (k) m.api_key = k;
     }
+    if (STATE.nowledgeToken && val.nowledge_mem) {
+      val.nowledge_mem.token = STATE.nowledgeToken;
+    }
+    for (const x of val.external_mcp_servers || []) {
+      const t = STATE.extMcpTokens[x.name];
+      if (t) x.token = t;
+    }
+    for (const b of val.telegram_bots || []) {
+      const t = STATE.botTokens[b.alias];
+      if (t) b.token = t;
+    }
     await api('/v1/admin/config', { method: 'PUT', body: JSON.stringify(val) });
     STATE.aiApiKeys = {};
+    STATE.nowledgeToken = '';
+    STATE.extMcpTokens = {};
+    STATE.botTokens = {};
     await Promise.all([loadConfig(), connect()]); toast('配置已保存并热生效');
   } catch (e) { toast(e.message, true); }
 }
@@ -1088,13 +1122,27 @@ function renderCreds() {
   $('credsBox').innerHTML = `<table><thead><tr><th>凭据名</th><th>Scopes</th><th>写来源</th><th>读来源</th></tr></thead><tbody>` +
     creds.map(c => `<tr><td><b>${esc(c.name)}</b></td><td>${esc(c.scopes.join(', '))}</td><td>${esc(c.allowed_write_sources.join(','))}</td><td>${esc(c.allowed_read_sources.join(','))}</td></tr>`).join('') + `</tbody></table>`;
 }
-async function loadWeeklyReport() {
+async function loadWeeklyReport(useAi = false) {
   try {
-    const d = await api('/v1/reports/weekly');
-    $('weeklyBox').textContent = (d.draft ? d.draft + '\n\n--- 元数据 ---\n' : '') + JSON.stringify({
+    let url = '/v1/reports/weekly';
+    if (useAi) {
+      const alias = (STATE.config?.ai_models && STATE.config.ai_models[0]?.alias) || 'brief-default';
+      url += '?use_ai=true&model_alias=' + encodeURIComponent(alias);
+      $('weeklyBox').textContent = `正在调用 AI 深度复盘 (${alias})，请稍候...`;
+    }
+    const d = await api(url);
+    const meta = {
       date_from: d.date_from, date_to: d.date_to, data_as_of: d.data_as_of,
       sources: d.sources, summary: d.summary, memories_status: d.memories_status
-    }, null, 2);
+    };
+    if (d.mcp_tool_calls !== undefined) {
+      meta.mcp_tool_calls = Array.isArray(d.mcp_tool_calls) ? d.mcp_tool_calls.length : d.mcp_tool_calls;
+    }
+    if (d.ai_model_alias) meta.ai_model_alias = d.ai_model_alias;
+    const mcpHeader = d.mcp_tool_calls !== undefined
+      ? `[MCP 工具调用次数: ${meta.mcp_tool_calls}]\n`
+      : '';
+    $('weeklyBox').textContent = (d.draft ? d.draft + '\n\n--- 元数据 ---\n' : '') + mcpHeader + JSON.stringify(meta, null, 2);
   } catch (e) { $('weeklyBox').textContent = e.message; }
 }
 
