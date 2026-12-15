@@ -1081,8 +1081,12 @@ def create_app(
         db.init_schema()
         active_admin_config = db.get_active_admin_config()
         if active_admin_config is not None:
-            _apply_runtime_config(resolved_settings, active_admin_config["settings"])
-            _refresh_runtime_clients()
+            try:
+                _apply_runtime_config(resolved_settings, active_admin_config["settings"])
+                _refresh_runtime_clients()
+            except Exception as exc:
+                logger.warning("Ignoring invalid active admin config revision %s: %s",
+                               active_admin_config.get("revision_id"), exc)
         _bootstrap_credentials(resolved_settings, db)
         app.state.settings = resolved_settings
         app.state.db = db
