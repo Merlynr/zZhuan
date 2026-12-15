@@ -110,6 +110,16 @@ class AdminNowledgeConfig(BaseModel):
     sync_working_memory: bool = True
     auto_distill_reviews: bool = True
 
+    @model_validator(mode="after")
+    def validate_token_env_name(self) -> AdminNowledgeConfig:
+        if self.token_env and (
+            self.token_env.startswith(("nmem_", "sk-", "eyJ"))
+            or any(ch.isspace() for ch in self.token_env)
+            or len(self.token_env) > 64
+        ):
+            raise ValueError("token_env must be an environment variable name (e.g. NOWLEDGE_MEM_TOKEN), not a raw secret")
+        return self
+
 
 class AdminWebhookTargetConfig(BaseModel):
     """Non-secret outbound webhook target settings."""

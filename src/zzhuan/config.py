@@ -244,6 +244,8 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         data["retention_days"] = int(env_retention)
     if env_backup_dir := os.environ.get("ZZHUAN_BACKUP_DIR"):
         data["backup_dir"] = env_backup_dir
+    if env_workers := os.environ.get("ZZHUAN_ENABLE_BACKGROUND_WORKERS"):
+        data["enable_background_workers"] = env_workers.strip().lower() in {"1", "true", "yes", "on"}
 
     settings = Settings.model_validate(data)
     # Validate timezone early on startup.

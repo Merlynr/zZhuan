@@ -4,7 +4,7 @@ retention_days = 90
 max_event_hops = 4
 prune_interval_seconds = 3600
 backup_dir = "/data/backups"
-enable_background_workers = false
+enable_background_workers = true
 
 [retry_policy]
 max_attempts = 3

@@ -286,7 +286,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card2)
           <input id="jobName" placeholder="任务名称" style="width:8rem">
           <select id="jobAction">
             <option>process_deliveries</option><option>process_digests</option>
-            <option>poll_stock</option><option>poll_helloman</option><option>ai_review</option>
+            <option>poll_stock</option><option>poll_helloman</option><option>poll_nowledge</option><option>ai_review</option>
           </select>
           <input id="jobSec" type="number" value="3600" min="15" style="width:5.5rem">
           <button class="btn-primary" onclick="saveJob()">保存循环任务</button>
