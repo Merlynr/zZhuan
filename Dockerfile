@@ -7,11 +7,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
     PATH="/app/.venv/bin:$PATH"
 
+ARG PYPI_INDEX_URL=https://pypi.org/simple
+ENV UV_INDEX_URL=${PYPI_INDEX_URL}
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+RUN python -m pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" "uv==0.13.9"
 
 WORKDIR /app
 
