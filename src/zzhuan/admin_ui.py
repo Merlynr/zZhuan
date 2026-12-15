@@ -151,6 +151,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card2)
           <div class="row">
             <button onclick="runSync('stock-web')">同步 stock-web</button>
             <button onclick="runSync('helloman')">同步 helloman</button>
+            <button onclick="runSync('nowledge-mem')">同步 nowledge-mem</button>
             <button class="btn-primary" onclick="processDeliveries()">处理到期投递</button>
           </div>
         </div>
@@ -664,14 +665,24 @@ function renderVisualConfig() {
       </div>
     </div>
     <div class="list-item">
-      <div class="row" style="margin-bottom:.35rem"><b class="mono">Nowledge Mem</b></div>
+      <div class="row" style="justify-content:space-between;margin-bottom:.35rem">
+        <b class="mono">Nowledge Mem</b>
+        <label class="row mono" style="font-size:.76rem"><input type="checkbox" ${s.nowledge_mem.sync_enabled!==false?'checked':''} onchange="STATE.config.nowledge_mem.sync_enabled=this.checked;syncJsonFromVisual()"> 定时同步</label>
+      </div>
       <div class="row" style="margin-bottom:.35rem">
         <input value="${esc(s.nowledge_mem.base_url||'')}" onchange="STATE.config.nowledge_mem.base_url=this.value;syncJsonFromVisual()" placeholder="http://nowledge-mem:端口 或 https://域名" style="flex:1">
         <input value="${esc(s.nowledge_mem.default_space||'')}" onchange="STATE.config.nowledge_mem.default_space=this.value||null;syncJsonFromVisual()" placeholder="default_space" style="width:7.5rem">
-        <label class="mono muted">超时(s) <input type="number" min="1" step="1" value="${s.nowledge_mem.timeout_seconds??10}" onchange="STATE.config.nowledge_mem.timeout_seconds=Number(this.value);syncJsonFromVisual()" style="width:5rem"></label>
+        <label class="mono muted">周期(s) <input type="number" min="10" step="10" value="${s.nowledge_mem.sync_interval_seconds??300}" onchange="STATE.config.nowledge_mem.sync_interval_seconds=Number(this.value);syncJsonFromVisual()" style="width:5.5rem"></label>
+        <label class="mono muted">超时(s) <input type="number" min="1" step="1" value="${s.nowledge_mem.timeout_seconds??10}" onchange="STATE.config.nowledge_mem.timeout_seconds=Number(this.value);syncJsonFromVisual()" style="width:4.5rem"></label>
       </div>
-      <div class="row">
+      <div class="row" style="margin-bottom:.35rem">
         <input value="${esc(s.nowledge_mem.token_env||'')}" onchange="STATE.config.nowledge_mem.token_env=this.value||null;syncJsonFromVisual()" placeholder="token_env (如 NOWLEDGE_MEM_TOKEN)" style="flex:1">
+      </div>
+      <div class="row mono" style="font-size:.75rem;gap:.75rem">
+        <label class="row"><input type="checkbox" ${s.nowledge_mem.sync_memories!==false?'checked':''} onchange="STATE.config.nowledge_mem.sync_memories=this.checked;syncJsonFromVisual()"> 同步 Memories</label>
+        <label class="row"><input type="checkbox" ${s.nowledge_mem.sync_threads!==false?'checked':''} onchange="STATE.config.nowledge_mem.sync_threads=this.checked;syncJsonFromVisual()"> 同步 Threads</label>
+        <label class="row"><input type="checkbox" ${s.nowledge_mem.sync_working_memory!==false?'checked':''} onchange="STATE.config.nowledge_mem.sync_working_memory=this.checked;syncJsonFromVisual()"> 同步 Working Memory</label>
+        <label class="row"><input type="checkbox" ${s.nowledge_mem.auto_distill_reviews!==false?'checked':''} onchange="STATE.config.nowledge_mem.auto_distill_reviews=this.checked;syncJsonFromVisual()"> 复盘自动沉淀</label>
       </div>
     </div>`;
 

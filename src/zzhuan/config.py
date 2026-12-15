@@ -93,6 +93,12 @@ class NowledgeMemConfig(BaseModel):
     token_env: str | None = None
     default_space: str | None = None
     timeout_seconds: float = Field(default=10.0, gt=0.0)
+    sync_enabled: bool = True
+    sync_interval_seconds: float = Field(default=300.0, gt=0.0)
+    sync_memories: bool = True
+    sync_threads: bool = True
+    sync_working_memory: bool = True
+    auto_distill_reviews: bool = True
 
     def resolved_token(self) -> str | None:
         if self.token:

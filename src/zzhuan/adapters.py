@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from zzhuan.db import EventIn
+from zzhuan.nowledge import NowledgeMemClient
 
 _VALID_LEVELS = frozenset({"debug", "info", "warn", "error", "critical"})
 _LEVEL_ALIASES = {
@@ -74,6 +75,17 @@ class HellomanContextResult(BaseModel):
 
     events: list[EventIn] = Field(default_factory=list)
     raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class NowledgeSyncResult(BaseModel):
+    """Result of polling Nowledge Mem memories, threads, and working memory."""
+
+    events: list[EventIn] = Field(default_factory=list)
+    cursor: str | None = None
+    is_backfill: bool = False
+    memories_fetched: int = 0
+    threads_fetched: int = 0
+    working_memory_fetched: bool = False
 
 
 class StockWebAdapter:
@@ -378,4 +390,184 @@ class HellomanAdapter:
             level="info",
             visibility=str(payload.get("visibility") or "shared")[:64],
             detail=detail,
+        )
+
+
+class NowledgeMemAdapter:
+    """Async adapter polling Nowledge Mem memories, threads, and working memory."""
+
+    source = "nowledge-mem"
+
+    def __init__(
+        self,
+        client: NowledgeMemClient,
+        *,
+        sync_memories: bool = True,
+        sync_threads: bool = True,
+        sync_working_memory: bool = True,
+        default_space: str | None = None,
+    ) -> None:
+        self.client = client
+        self.sync_memories = sync_memories
+        self.sync_threads = sync_threads
+        self.sync_working_memory = sync_working_memory
+        self.default_space = default_space
+
+    async def poll(self, cursor: str | None = None) -> NowledgeSyncResult:
+        state: dict[str, Any] = {}
+        if cursor:
+            try:
+                parsed = json.loads(cursor)
+                if isinstance(parsed, dict):
+                    state = parsed
+            except json.JSONDecodeError:
+                state = {}
+
+        is_backfill = not bool(state)
+        prev_memory_ts = str(state.get("memory_ts") or "")
+        prev_thread_ts = str(state.get("thread_ts") or "")
+        prev_wm_hash = str(state.get("wm_hash") or "")
+
+        events: list[EventIn] = []
+        max_memory_ts = prev_memory_ts
+        max_thread_ts = prev_thread_ts
+        new_wm_hash = prev_wm_hash
+        memories_fetched = 0
+        threads_fetched = 0
+        wm_fetched = False
+
+        if self.sync_memories:
+            memories = await self.client.list_memories(space=self.default_space, limit=50)
+            memories_fetched = len(memories)
+            for item in memories:
+                ev, ts_key = self._normalize_memory(item)
+                if ts_key > max_memory_ts:
+                    max_memory_ts = ts_key
+                if not prev_memory_ts or ts_key > prev_memory_ts:
+                    events.append(ev)
+
+        if self.sync_threads:
+            threads = await self.client.list_threads(space=self.default_space, limit=30)
+            threads_fetched = len(threads)
+            for item in threads:
+                ev, ts_key = self._normalize_thread(item)
+                if ts_key > max_thread_ts:
+                    max_thread_ts = ts_key
+                if not prev_thread_ts or ts_key > prev_thread_ts:
+                    events.append(ev)
+
+        if self.sync_working_memory:
+            wm = await self.client.get_working_memory(space=self.default_space)
+            if wm is not None:
+                wm_fetched = True
+                wm_hash = hashlib.sha256(wm["content"].encode("utf-8")).hexdigest()
+                new_wm_hash = wm_hash
+                if wm_hash != prev_wm_hash:
+                    events.append(self._normalize_working_memory(wm, wm_hash))
+
+        next_cursor = json.dumps(
+            {
+                "memory_ts": max_memory_ts,
+                "thread_ts": max_thread_ts,
+                "wm_hash": new_wm_hash,
+            },
+            sort_keys=True,
+        )
+        return NowledgeSyncResult(
+            events=events,
+            cursor=next_cursor,
+            is_backfill=is_backfill,
+            memories_fetched=memories_fetched,
+            threads_fetched=threads_fetched,
+            working_memory_fetched=wm_fetched,
+        )
+
+    def _normalize_memory(self, item: dict[str, Any]) -> tuple[EventIn, str]:
+        mem_id = str(item.get("memory_id") or hashlib.sha256(
+            json.dumps(item, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:16])
+        occurred_at = _parse_datetime(item.get("updated_at"))
+        ts_key = occurred_at.isoformat()
+        unit_type = str(item.get("unit_type") or "note").strip().lower()
+        title = item.get("title") or ""
+        content = str(item.get("content") or "").strip()
+        summary = f"{title}: {content}" if title and content else (title or content or f"Memory {mem_id}")
+        event = EventIn(
+            source=self.source,
+            source_event_id=f"memory:{mem_id}:{ts_key}"[:256],
+            event_type=f"memory.{unit_type}"[:128],
+            occurred_at=occurred_at,
+            summary=summary[:2000],
+            level="info",
+            visibility="private",
+            privacy_level="personal",
+            entity_type="memory",
+            entity_id=mem_id[:128],
+            entity_version=ts_key,
+            detail={
+                "memory_id": mem_id,
+                "unit_type": unit_type,
+                "labels": list(item.get("labels") or []),
+                "importance": item.get("importance"),
+                "space": item.get("space"),
+            },
+        )
+        return event, ts_key
+
+    def _normalize_thread(self, item: dict[str, Any]) -> tuple[EventIn, str]:
+        tid = str(item.get("thread_id") or hashlib.sha256(
+            json.dumps(item, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:16])
+        occurred_at = _parse_datetime(item.get("updated_at"))
+        ts_key = occurred_at.isoformat()
+        client_app = str(item.get("source") or "ai")
+        title = str(item.get("title") or "Untitled thread")
+        summary = f"[{client_app}] {title}"
+        if item.get("summary"):
+            summary = f"{summary} — {item['summary']}"
+        event = EventIn(
+            source=self.source,
+            source_event_id=f"thread:{tid}:{ts_key}"[:256],
+            event_type="thread.activity",
+            occurred_at=occurred_at,
+            summary=summary[:2000],
+            level="info",
+            visibility="private",
+            privacy_level="personal",
+            entity_type="thread",
+            entity_id=tid[:128],
+            entity_version=ts_key,
+            detail={
+                "thread_id": tid,
+                "client": client_app,
+                "title": title,
+                "message_count": item.get("message_count"),
+                "space": item.get("space"),
+            },
+        )
+        return event, ts_key
+
+    def _normalize_working_memory(self, wm: dict[str, Any], wm_hash: str) -> EventIn:
+        occurred_at = _parse_datetime(wm.get("updated_at"))
+        space = str(wm.get("space") or "default")
+        content = str(wm.get("content") or "").strip()
+        first_line = next((line.strip("# ").strip() for line in content.splitlines() if line.strip()), "")
+        summary = first_line or f"Working memory briefing ({space})"
+        return EventIn(
+            source=self.source,
+            source_event_id=f"working-memory:{space}:{wm_hash[:16]}"[:256],
+            event_type="working_memory.briefing",
+            occurred_at=occurred_at,
+            summary=summary[:2000],
+            level="info",
+            visibility="private",
+            privacy_level="personal",
+            entity_type="working_memory",
+            entity_id=space[:128],
+            entity_version=wm_hash[:16],
+            detail={
+                "space": space,
+                "content_preview": content[:800],
+                "wm_hash": wm_hash[:16],
+            },
         )

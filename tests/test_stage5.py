@@ -876,7 +876,7 @@ def test_stage5_full_e2e_implementation_plan_flow(tmp_path: Path) -> None:
                     json={"quest_id": "quest-e2e-99", "title": body.get("title")},
                 )
 
-        if request.url.host == "nowledge.example.invalid" and request.url.path == "/api/memories/search":
+        if request.url.host == "nowledge.example.invalid" and request.url.path in ("/memories/search", "/api/memories/search"):
             return httpx.Response(
                 200,
                 json={

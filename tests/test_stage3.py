@@ -145,7 +145,7 @@ def test_mcp_streamable_http_protocol_json_sse_and_session_lifecycle(tmp_path: P
     settings = _make_stage3_settings(db_file)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "nowledge.example.invalid" and request.url.path == "/api/memories/search":
+        if request.url.host == "nowledge.example.invalid" and request.url.path in ("/memories/search", "/api/memories/search"):
             return httpx.Response(
                 200,
                 json={
@@ -291,7 +291,7 @@ def test_permission_boundaries_and_cross_app_review_context(tmp_path: Path) -> N
     write_upstream_calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "nowledge.example.invalid" and request.url.path == "/api/memories/search":
+        if request.url.host == "nowledge.example.invalid" and request.url.path in ("/memories/search", "/api/memories/search"):
             return httpx.Response(
                 200,
                 json={

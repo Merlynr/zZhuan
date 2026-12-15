@@ -486,6 +486,8 @@ async def build_structured_review(
     memories: list[dict[str, Any]] = []
     memories_status = "not_configured"
     memory_error: str | None = None
+    working_memory: dict[str, Any] | None = None
+    recent_threads: list[dict[str, Any]] = []
     if nowledge_client is not None:
         try:
             raw_memories = await _maybe_await(
@@ -502,6 +504,21 @@ async def build_structured_review(
             memories = []
             memories_status = "error"
             memory_error = f"{type(exc).__name__}: {exc}"
+        if hasattr(nowledge_client, "get_working_memory"):
+            try:
+                working_memory = await _maybe_await(
+                    nowledge_client.get_working_memory(space=memory_space)
+                )
+            except Exception as exc:
+                logger.warning("Nowledge Mem working memory fetch failed: %s", exc)
+        if hasattr(nowledge_client, "list_threads"):
+            try:
+                raw_threads = await _maybe_await(
+                    nowledge_client.list_threads(space=memory_space, limit=5)
+                )
+                recent_threads = [dict(t) for t in (raw_threads or [])]
+            except Exception as exc:
+                logger.warning("Nowledge Mem thread list failed: %s", exc)
 
     sources = sorted((summary.get("by_source") or {}).keys())
     data_as_of = _compute_data_as_of(
@@ -565,6 +582,8 @@ async def build_structured_review(
         "memories": memories,
         "memories_status": memories_status,
         "memory_error": memory_error,
+        "working_memory": working_memory,
+        "recent_threads": recent_threads,
         "citations": citations,
         "draft": draft,
     }
@@ -695,7 +714,7 @@ def _build_outbound_context(
         {key: value for key, value in mem.items() if key in memory_fields}
         for mem in structured.get("memories", [])
     ]
-    return {
+    ctx_payload: dict[str, Any] = {
         "timezone": structured.get("timezone"),
         "date_from": structured.get("date_from"),
         "date_to": structured.get("date_to"),
@@ -706,6 +725,24 @@ def _build_outbound_context(
         "events": list(sanitized_events),
         "memories": sanitized_memories,
     }
+    if structured.get("recent_threads"):
+        ctx_payload["recent_threads"] = [
+            {
+                "thread_id": t.get("thread_id"),
+                "title": t.get("title"),
+                "source": t.get("source"),
+                "updated_at": t.get("updated_at"),
+            }
+            for t in structured["recent_threads"]
+        ]
+    wm = structured.get("working_memory")
+    if isinstance(wm, dict) and "content" in memory_fields and wm.get("content"):
+        ctx_payload["working_memory"] = {
+            "space": wm.get("space"),
+            "updated_at": wm.get("updated_at"),
+            "content": str(wm["content"])[:2000],
+        }
+    return ctx_payload
 
 
 def _extract_ai_text(response: Any) -> str:
@@ -896,3 +933,36 @@ async def generate_review_report(
             "model_alias": model_alias,
             "outbound_policy": outbound_policy,
         }
+
+
+async def distill_review_to_nowledge(
+    nowledge_client: Any,
+    report: dict[str, Any],
+    *,
+    space: str | None = None,
+    operation_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Persist a generated review summary back to Nowledge Mem with idempotency."""
+    if nowledge_client is None or not hasattr(nowledge_client, "create_memory"):
+        return None
+    draft = str(report.get("draft") or "").strip()
+    if not draft:
+        return None
+    date_from = report.get("date_from") or ""
+    date_to = report.get("date_to") or ""
+    title = f"zZhuan Review ({date_from}..{date_to})" if date_from or date_to else "zZhuan Review"
+    try:
+        return await _maybe_await(
+            nowledge_client.create_memory(
+                content=draft[:30000],
+                title=title,
+                unit_type="learning",
+                labels=["zzhuan-review", "auto-distill"],
+                importance=0.7,
+                space=space,
+                operation_id=operation_id,
+            )
+        )
+    except Exception as exc:
+        logger.warning("Failed to distill review to Nowledge Mem: %s", exc)
+        return None

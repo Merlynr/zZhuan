@@ -17,7 +17,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Respo
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from zzhuan.adapters import HellomanAdapter, StockWebAdapter
+from zzhuan.adapters import HellomanAdapter, NowledgeMemAdapter, StockWebAdapter
 from zzhuan.admin_ui import ADMIN_HTML
 from zzhuan.ai import (
     AiGateway,
@@ -61,7 +61,7 @@ from zzhuan.governance import sanitize_event_fields
 from zzhuan.mcp import create_mcp_router
 from zzhuan.inbound_webhook import create_inbound_webhook_router
 from zzhuan.nowledge import HellomanQuestClient, NowledgeMemClient
-from zzhuan.review import generate_review_report
+from zzhuan.review import distill_review_to_nowledge, generate_review_report
 from zzhuan.scheduler import ScheduleIn, next_run
 from zzhuan.snapshot_access import query_authorized_snapshots
 
@@ -103,6 +103,12 @@ class AdminNowledgeConfig(BaseModel):
     token_env: str | None = None
     default_space: str | None = None
     timeout_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
+    sync_enabled: bool = True
+    sync_interval_seconds: float = Field(default=300.0, gt=0.0, le=86400.0)
+    sync_memories: bool = True
+    sync_threads: bool = True
+    sync_working_memory: bool = True
+    auto_distill_reviews: bool = True
 
 
 class AdminWebhookTargetConfig(BaseModel):
@@ -242,6 +248,12 @@ def _runtime_config_payload(settings: Settings) -> dict[str, Any]:
             "token_env": settings.nowledge_mem.token_env,
             "default_space": settings.nowledge_mem.default_space,
             "timeout_seconds": settings.nowledge_mem.timeout_seconds,
+            "sync_enabled": settings.nowledge_mem.sync_enabled,
+            "sync_interval_seconds": settings.nowledge_mem.sync_interval_seconds,
+            "sync_memories": settings.nowledge_mem.sync_memories,
+            "sync_threads": settings.nowledge_mem.sync_threads,
+            "sync_working_memory": settings.nowledge_mem.sync_working_memory,
+            "auto_distill_reviews": settings.nowledge_mem.auto_distill_reviews,
         },
         "webhook_targets": [
             {
@@ -383,6 +395,12 @@ def _apply_runtime_config(settings: Settings, values: dict[str, Any]) -> None:
         settings.nowledge_mem.token_env = parsed.nowledge_mem.token_env
         settings.nowledge_mem.default_space = parsed.nowledge_mem.default_space
         settings.nowledge_mem.timeout_seconds = parsed.nowledge_mem.timeout_seconds
+        settings.nowledge_mem.sync_enabled = parsed.nowledge_mem.sync_enabled
+        settings.nowledge_mem.sync_interval_seconds = parsed.nowledge_mem.sync_interval_seconds
+        settings.nowledge_mem.sync_memories = parsed.nowledge_mem.sync_memories
+        settings.nowledge_mem.sync_threads = parsed.nowledge_mem.sync_threads
+        settings.nowledge_mem.sync_working_memory = parsed.nowledge_mem.sync_working_memory
+        settings.nowledge_mem.auto_distill_reviews = parsed.nowledge_mem.auto_distill_reviews
     if parsed.timezone is not None:
         ZoneInfo(parsed.timezone)
         settings.timezone = parsed.timezone
@@ -622,6 +640,90 @@ async def _run_helloman_sync(
     return batch
 
 
+async def _run_nowledge_sync(
+    db: Database,
+    settings: Settings,
+    adapter: NowledgeMemAdapter,
+) -> dict[str, Any]:
+    cursor_row = db.get_sync_cursor("nowledge-mem")
+    prev_cursor = cursor_row["cursor"] if cursor_row else None
+    try:
+        result = await adapter.poll(cursor=prev_cursor)
+    except Exception as exc:
+        db.ingest_batch_with_cursor(
+            "nowledge-mem",
+            [],
+            prev_cursor,
+            None,
+            create_deliveries=False,
+            status="error",
+            error_message=str(exc),
+        )
+        raise
+
+    governed_events = [
+        governed for event in result.events
+        if (governed := _govern_payload(event, settings, db)) is not None
+    ]
+    batch = db.ingest_batch_with_cursor(
+        "nowledge-mem",
+        governed_events,
+        result.cursor,
+        lambda ev: settings.match_forward_rules(ev.source, ev.event_type, ev.level),
+        create_deliveries=not result.is_backfill,
+        status="ok",
+        error_message=None,
+    )
+    for event in governed_events:
+        _mark_data_rule_cooldowns(event, settings, db)
+    return {
+        **batch,
+        "is_backfill": result.is_backfill,
+        "memories_fetched": result.memories_fetched,
+        "threads_fetched": result.threads_fetched,
+        "working_memory_fetched": result.working_memory_fetched,
+    }
+
+
+def _ensure_default_workers(db: Database, settings: Settings) -> None:
+    """Seed default scheduled workers once without overwriting user edits."""
+    now = datetime.now(timezone.utc)
+    defaults = [
+        {
+            "name": "process-digests",
+            "kind": "interval",
+            "action": "process_digests",
+            "interval_seconds": 3600,
+            "payload": {},
+            "enabled": True,
+        },
+        {
+            "name": "daily-nowledge-review",
+            "kind": "interval",
+            "action": "ai_review",
+            "interval_seconds": 86400,
+            "payload": {
+                "model_alias": settings.ai_models[0].alias if settings.ai_models else "brief-default",
+                "lookback_days": 1,
+            },
+            "enabled": bool(settings.nowledge_mem.base_url and settings.ai_models),
+        },
+    ]
+    for item in defaults:
+        if db.get_schedule(item["name"]) is None:
+            sched = ScheduleIn.model_validate(item)
+            db.upsert_schedule(
+                name=sched.name,
+                kind=sched.kind,
+                action=sched.action,
+                interval_seconds=sched.interval_seconds,
+                run_at=None,
+                payload=sched.payload,
+                enabled=sched.enabled,
+                next_run_at=next_run(sched, now),
+            )
+
+
 async def _process_due_deliveries(
     db: Database,
     telegram_sender: TelegramSender,
@@ -773,6 +875,8 @@ async def _execute_schedule_job(
         return await _run_stock_web_sync(db, settings, app.state.stock_adapter_factory())
     if action == "poll_helloman":
         return await _run_helloman_sync(db, settings, app.state.helloman_adapter_factory())
+    if action == "poll_nowledge":
+        return await _run_nowledge_sync(db, settings, app.state.nowledge_adapter_factory())
     if action == "process_deliveries":
         return await _process_due_deliveries(
             db, app.state.telegram_sender_factory(), app.state.webhook_sender_factory()
@@ -835,7 +939,15 @@ async def _execute_schedule_job(
             db.ingest_event(governed, settings.match_forward_rules(
                 governed.source, governed.event_type, governed.level))
             _mark_data_rule_cooldowns(governed, settings, db)
-        return {"action": action, "ai_used": report.get("ai_used", False)}
+        distilled = None
+        if settings.nowledge_mem.auto_distill_reviews:
+            distilled = await distill_review_to_nowledge(
+                getattr(app.state, "nowledge_client", None),
+                report,
+                space=settings.nowledge_mem.default_space,
+                operation_id=f"review:{job['name']}:{job.get('next_run_at') or now.date().isoformat()}",
+            )
+        return {"action": action, "ai_used": report.get("ai_used", False), "distilled": bool(distilled)}
     raise ValueError(f"Unsupported schedule action: {action}")
 
 
@@ -921,6 +1033,26 @@ def create_app(
             client=app.state.http_client,
         )
 
+    def _build_nowledge_adapter() -> NowledgeMemAdapter:
+        override = getattr(app.state, "nowledge_adapter", None)
+        if override is not None:
+            return override
+        client = getattr(app.state, "nowledge_client", None) or NowledgeMemClient(
+            resolved_settings.nowledge_mem.base_url,
+            token=resolved_settings.nowledge_mem.resolved_token(),
+            token_env=resolved_settings.nowledge_mem.token_env,
+            default_space=resolved_settings.nowledge_mem.default_space,
+            timeout_seconds=resolved_settings.nowledge_mem.timeout_seconds,
+            client=app.state.http_client,
+        )
+        return NowledgeMemAdapter(
+            client,
+            sync_memories=resolved_settings.nowledge_mem.sync_memories,
+            sync_threads=resolved_settings.nowledge_mem.sync_threads,
+            sync_working_memory=resolved_settings.nowledge_mem.sync_working_memory,
+            default_space=resolved_settings.nowledge_mem.default_space,
+        )
+
     def _build_telegram_sender() -> TelegramSender:
         override = getattr(app.state, "telegram_sender", None)
         if override is not None:
@@ -960,6 +1092,7 @@ def create_app(
 
         tasks: list[asyncio.Task[None]] = []
         if resolved_settings.enable_background_workers:
+            _ensure_default_workers(db, resolved_settings)
             tasks.append(
                 asyncio.create_task(
                     _dynamic_sync_loop(
@@ -975,6 +1108,19 @@ def create_app(
                         "helloman-sync",
                         lambda: resolved_settings.helloman,
                         lambda: _run_helloman_sync(db, resolved_settings, _build_helloman_adapter()),
+                    )
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
+                    _dynamic_sync_loop(
+                        "nowledge-mem-sync",
+                        lambda: UpstreamSyncConfig(
+                            enabled=resolved_settings.nowledge_mem.sync_enabled,
+                            base_url=resolved_settings.nowledge_mem.base_url,
+                            interval_seconds=resolved_settings.nowledge_mem.sync_interval_seconds,
+                        ),
+                        lambda: _run_nowledge_sync(db, resolved_settings, _build_nowledge_adapter()),
                     )
                 )
             )
@@ -1055,6 +1201,7 @@ def create_app(
     app.state.quest_client = getattr(app.state, "quest_client", quest_client)
     app.state.stock_adapter_factory = _build_stock_adapter
     app.state.helloman_adapter_factory = _build_helloman_adapter
+    app.state.nowledge_adapter_factory = _build_nowledge_adapter
     app.state.telegram_sender_factory = _build_telegram_sender
     app.state.webhook_sender_factory = _build_webhook_sender
     app.state.ai_gateway = ai_gateway
@@ -1154,6 +1301,9 @@ def create_app(
                     "base_url": resolved_settings.nowledge_mem.base_url,
                     "default_space": resolved_settings.nowledge_mem.default_space,
                     "timeout_seconds": resolved_settings.nowledge_mem.timeout_seconds,
+                    "sync_enabled": resolved_settings.nowledge_mem.sync_enabled,
+                    "sync_interval_seconds": resolved_settings.nowledge_mem.sync_interval_seconds,
+                    "auto_distill_reviews": resolved_settings.nowledge_mem.auto_distill_reviews,
                 },
             },
             "inbound_webhooks": [
@@ -1488,7 +1638,7 @@ def create_app(
         principal: Principal = Depends(require_scope("events:write")),
         db: Database = Depends(get_db),
     ) -> dict[str, Any]:
-        if source not in ("stock-web", "helloman"):
+        if source not in ("stock-web", "helloman", "nowledge-mem"):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Unknown sync source: {source}",
@@ -1511,6 +1661,20 @@ def create_app(
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Upstream sync failed for stock-web: {exc}",
+                ) from exc
+
+        if source == "nowledge-mem":
+            if not resolved_settings.nowledge_mem.base_url:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="nowledge_mem.base_url is not configured",
+                )
+            try:
+                return await _run_nowledge_sync(db, resolved_settings, _build_nowledge_adapter())
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Upstream sync failed for nowledge-mem: {exc}",
                 ) from exc
 
         if not resolved_settings.helloman.base_url:
