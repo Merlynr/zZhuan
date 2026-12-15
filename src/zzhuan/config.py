@@ -99,6 +99,9 @@ class NowledgeMemConfig(BaseModel):
     sync_threads: bool = True
     sync_working_memory: bool = True
     auto_distill_reviews: bool = True
+    min_importance: float = Field(default=0.0, ge=0.0, le=1.0)
+    push_min_importance: float = Field(default=0.7, ge=0.0, le=1.0)
+    sync_unit_types: list[str] = Field(default_factory=list)
 
     def resolved_token(self) -> str | None:
         if self.token:

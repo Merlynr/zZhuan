@@ -771,6 +771,24 @@ def _extract_ai_text(response: Any) -> str:
     raise ValueError("AI gateway response contained no completion text")
 
 
+def _extract_tool_calls(response: Any) -> list[dict[str, Any]]:
+    if not isinstance(response, Mapping):
+        return []
+    choices = response.get("choices")
+    if not isinstance(choices, Sequence) or not choices:
+        return []
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        return []
+    message = first.get("message")
+    if not isinstance(message, Mapping):
+        return []
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        return []
+    return [dict(c) for c in raw_calls if isinstance(c, Mapping)]
+
+
 async def generate_review_report(
     db: ReviewDatabaseProtocol,
     principal: Principal,
@@ -790,6 +808,9 @@ async def generate_review_report(
     allowed_sources: Sequence[str] | None = None,
     allowed_fields: Sequence[str] | None = None,
     now: datetime | None = None,
+    external_mcp_proxy: Any = None,
+    max_tool_rounds: int = 4,
+    max_tool_calls: int = 10,
 ) -> dict[str, Any]:
     """Generate a structured review report, optionally enriched via AI with safe degradation."""
     structured = await build_structured_review(
@@ -883,28 +904,104 @@ async def generate_review_report(
             if "*" in allowed_source_set or ev.get("source") in allowed_source_set
         ]
         outbound_privacy_level = max(selected_privacy, key=lambda level: privacy_rank.get(level, 2), default="public")
-        payload = {
-            "model": model_alias,
-            "zzhuan_privacy_level": outbound_privacy_level,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a personal review assistant. Generate a concise Markdown review draft "
-                        "strictly grounded in the provided JSON context. Cite exact event identifiers "
-                        "(id/source_event_id) and memory_id values, highlight stock-web alerts, helloman "
-                        "task status, long-term rules, and any sync gaps."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": json.dumps(outbound_context, ensure_ascii=False),
-                },
-            ],
-        }
-        response = await _maybe_await(
-            ai_gateway.chat_completions(principal, payload, stream=False)
-        )
+        openai_tools: list[dict[str, Any]] = []
+        if external_mcp_proxy is not None and principal.has_scope("mcp:read"):
+            for srv_name in list(getattr(external_mcp_proxy, "servers", {}).keys()):
+                try:
+                    await _maybe_await(external_mcp_proxy.list_tools(srv_name))
+                except Exception as exc:
+                    logger.warning("External MCP tools/list skipped for %s: %s", srv_name, exc)
+            openai_tools = external_mcp_proxy.get_openai_tools()
+
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a personal review assistant. Generate a concise Markdown review draft "
+                    "strictly grounded in the provided JSON context. Cite exact event identifiers "
+                    "(id/source_event_id) and memory_id values, highlight stock-web alerts, helloman "
+                    "task status, long-term rules, and any sync gaps."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(outbound_context, ensure_ascii=False),
+            },
+        ]
+        tool_trace: list[dict[str, Any]] = []
+        response: Any = None
+        if openai_tools:
+            calls_used = 0
+            for _ in range(max(1, max_tool_rounds)):
+                payload = {
+                    "model": model_alias,
+                    "zzhuan_privacy_level": outbound_privacy_level,
+                    "messages": messages,
+                    "tools": openai_tools,
+                    "tool_choice": "auto",
+                }
+                response = await _maybe_await(
+                    ai_gateway.chat_completions(principal, payload, stream=False)
+                )
+                tool_calls = _extract_tool_calls(response)
+                if not tool_calls or calls_used >= max_tool_calls:
+                    break
+                assistant_msg = dict(((response.get("choices") or [{}])[0]).get("message") or {})
+                messages.append(assistant_msg)
+                for tc in tool_calls:
+                    if calls_used >= max_tool_calls:
+                        break
+                    fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+                    fn_name = str(fn.get("name") or "")
+                    parsed = external_mcp_proxy.parse_openai_tool_name(fn_name)
+                    if parsed is None:
+                        continue
+                    srv_name, tool_name = parsed
+                    try:
+                        raw_args = fn.get("arguments") or "{}"
+                        args_dict = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except Exception:
+                        args_dict = {}
+                    try:
+                        tool_res = await _maybe_await(
+                            external_mcp_proxy.call(
+                                server_name=srv_name,
+                                tool_name=tool_name,
+                                arguments=args_dict,
+                                principal=principal,
+                            )
+                        )
+                        tool_trace.append({"server": srv_name, "tool": tool_name, "ok": True})
+                    except Exception as exc:
+                        tool_res = {"error": str(exc)}
+                        tool_trace.append({"server": srv_name, "tool": tool_name, "ok": False, "error": str(exc)})
+                    calls_used += 1
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": str(tc.get("id") or f"call_{calls_used}"),
+                        "content": json.dumps(tool_res, ensure_ascii=False, default=str)[:4000],
+                    })
+            if _extract_tool_calls(response):
+                response = await _maybe_await(
+                    ai_gateway.chat_completions(
+                        principal,
+                        {
+                            "model": model_alias,
+                            "zzhuan_privacy_level": outbound_privacy_level,
+                            "messages": messages,
+                        },
+                        stream=False,
+                    )
+                )
+        else:
+            payload = {
+                "model": model_alias,
+                "zzhuan_privacy_level": outbound_privacy_level,
+                "messages": messages,
+            }
+            response = await _maybe_await(
+                ai_gateway.chat_completions(principal, payload, stream=False)
+            )
         ai_draft = _extract_ai_text(response)
         return {
             **structured,
@@ -915,6 +1012,7 @@ async def generate_review_report(
             "degrade_reason": None,
             "model_alias": model_alias,
             "outbound_policy": outbound_policy,
+            "mcp_tool_calls": tool_trace,
             "ai_model": response.get("model") if isinstance(response, dict) else None,
             "ai_usage": response.get("usage") if isinstance(response, dict) else None,
         }
@@ -951,6 +1049,20 @@ async def distill_review_to_nowledge(
     date_from = report.get("date_from") or ""
     date_to = report.get("date_to") or ""
     title = f"zZhuan Review ({date_from}..{date_to})" if date_from or date_to else "zZhuan Review"
+    if hasattr(nowledge_client, "search_memories"):
+        try:
+            existing = await _maybe_await(
+                nowledge_client.search_memories(query=title, space=space, limit=3)
+            )
+            for item in existing or []:
+                if isinstance(item, Mapping) and str(item.get("title") or "") == title:
+                    return {
+                        "skipped": True,
+                        "reason": "duplicate_title",
+                        "memory_id": item.get("memory_id"),
+                    }
+        except Exception as exc:
+            logger.warning("Pre-distill duplicate check failed: %s", exc)
     try:
         return await _maybe_await(
             nowledge_client.create_memory(

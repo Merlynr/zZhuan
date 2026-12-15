@@ -677,6 +677,11 @@ function renderVisualConfig() {
       </div>
       <div class="row" style="margin-bottom:.35rem">
         <input value="${esc(s.nowledge_mem.token_env||'')}" onchange="STATE.config.nowledge_mem.token_env=this.value||null;syncJsonFromVisual()" placeholder="token_env (如 NOWLEDGE_MEM_TOKEN)" style="flex:1">
+        <label class="mono muted">最低重要度 <input type="number" min="0" max="1" step="0.1" value="${s.nowledge_mem.min_importance??0}" onchange="STATE.config.nowledge_mem.min_importance=Number(this.value);syncJsonFromVisual()" style="width:4.5rem"></label>
+        <label class="mono muted">推送阈值 <input type="number" min="0" max="1" step="0.1" value="${s.nowledge_mem.push_min_importance??0.7}" onchange="STATE.config.nowledge_mem.push_min_importance=Number(this.value);syncJsonFromVisual()" style="width:4.5rem"></label>
+      </div>
+      <div class="row" style="margin-bottom:.35rem">
+        <input value="${esc((s.nowledge_mem.sync_unit_types||[]).join(','))}" onchange="STATE.config.nowledge_mem.sync_unit_types=csv(this.value);syncJsonFromVisual()" placeholder="sync_unit_types (逗号, 留空全部, 如 learning,decision,plan)" style="flex:1">
       </div>
       <div class="row mono" style="font-size:.75rem;gap:.75rem">
         <label class="row"><input type="checkbox" ${s.nowledge_mem.sync_memories!==false?'checked':''} onchange="STATE.config.nowledge_mem.sync_memories=this.checked;syncJsonFromVisual()"> 同步 Memories</label>
@@ -998,8 +1003,27 @@ function renderGatewayStatic() {
     </div>`).join('') || '<div class="muted mono">未配置 AI 模型别名</div>';
 
   $('mcpServersBox').innerHTML = (o.external_mcp_servers || []).map(s => `
-    <div class="list-item"><b class="mono">${esc(s.name)}</b> <span class="muted mono">read:[${esc(s.read_tools.join(','))}] write:[${esc(s.write_tools.join(','))}]</span></div>
+    <div class="list-item">
+      <div class="row" style="justify-content:space-between">
+        <div><b class="mono">${esc(s.name)}</b> <span class="muted mono">read:[${esc(s.read_tools.join(','))}] write:[${esc(s.write_tools.join(','))}]</span></div>
+        <button onclick="discoverMcpTools('${esc(s.name)}', true)">刷新工具列表</button>
+      </div>
+      <div id="mcpTools_${esc(s.name)}" class="mono muted" style="font-size:11px;margin-top:.3rem"></div>
+    </div>
   `).join('') || '<div class="muted mono">未配置外部 MCP 服务</div>';
+}
+async function discoverMcpTools(name, refresh) {
+  const box = $('mcpTools_' + name);
+  if (box) box.textContent = '加载中...';
+  try {
+    const d = await api('/v1/admin/external-mcp/' + encodeURIComponent(name) + '/tools?refresh=' + (refresh ? 'true' : 'false'));
+    const items = d.items || [];
+    if (box) box.innerHTML = items.length
+      ? items.map(t => `<span class="pill ${t.mode==='read'?'ok':(t.mode==='write'?'warn':'')}" title="${esc(t.description)}">${esc(t.name)} (${esc(t.mode)})</span>`).join(' ')
+      : '未发现工具';
+  } catch (e) {
+    if (box) box.textContent = e.message;
+  }
 }
 async function loadAiUsage() {
   try { $('aiUsageBox').textContent = JSON.stringify(await api('/v1/ai/usage'), null, 2); }

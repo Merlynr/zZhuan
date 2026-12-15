@@ -406,12 +406,50 @@ class NowledgeMemAdapter:
         sync_threads: bool = True,
         sync_working_memory: bool = True,
         default_space: str | None = None,
+        min_importance: float = 0.0,
+        push_min_importance: float = 0.7,
+        sync_unit_types: list[str] | None = None,
+        max_pages: int = 5,
     ) -> None:
         self.client = client
         self.sync_memories = sync_memories
         self.sync_threads = sync_threads
         self.sync_working_memory = sync_working_memory
         self.default_space = default_space
+        self.min_importance = float(min_importance)
+        self.push_min_importance = float(push_min_importance)
+        self.sync_unit_types = {t.strip().lower() for t in (sync_unit_types or []) if t.strip()}
+        self.max_pages = max(1, int(max_pages))
+
+    async def _collect_paginated(
+        self,
+        fetch_page: Any,
+        normalize_fn: Any,
+        prev_ts: str,
+        page_size: int,
+    ) -> tuple[list[EventIn], str, int]:
+        collected: list[EventIn] = []
+        max_ts = prev_ts
+        total_fetched = 0
+        for page in range(self.max_pages):
+            items = await fetch_page(page * page_size, page_size)
+            if not items:
+                break
+            total_fetched += len(items)
+            saw_old = False
+            for item in items:
+                ev, ts_key = normalize_fn(item)
+                if ev is None:
+                    continue
+                if ts_key > max_ts:
+                    max_ts = ts_key
+                if not prev_ts or ts_key > prev_ts:
+                    collected.append(ev)
+                else:
+                    saw_old = True
+            if saw_old or len(items) < page_size:
+                break
+        return collected, max_ts, total_fetched
 
     async def poll(self, cursor: str | None = None) -> NowledgeSyncResult:
         state: dict[str, Any] = {}
@@ -437,24 +475,32 @@ class NowledgeMemAdapter:
         wm_fetched = False
 
         if self.sync_memories:
-            memories = await self.client.list_memories(space=self.default_space, limit=50)
-            memories_fetched = len(memories)
-            for item in memories:
-                ev, ts_key = self._normalize_memory(item)
-                if ts_key > max_memory_ts:
-                    max_memory_ts = ts_key
-                if not prev_memory_ts or ts_key > prev_memory_ts:
-                    events.append(ev)
+            imp_min = self.min_importance if self.min_importance > 0 else None
+            mem_events, max_memory_ts, memories_fetched = await self._collect_paginated(
+                lambda offset, limit: self.client.list_memories(
+                    space=self.default_space,
+                    limit=limit,
+                    offset=offset,
+                    importance_min=imp_min,
+                ),
+                self._normalize_memory,
+                prev_memory_ts,
+                50,
+            )
+            events.extend(mem_events)
 
         if self.sync_threads:
-            threads = await self.client.list_threads(space=self.default_space, limit=30)
-            threads_fetched = len(threads)
-            for item in threads:
-                ev, ts_key = self._normalize_thread(item)
-                if ts_key > max_thread_ts:
-                    max_thread_ts = ts_key
-                if not prev_thread_ts or ts_key > prev_thread_ts:
-                    events.append(ev)
+            thr_events, max_thread_ts, threads_fetched = await self._collect_paginated(
+                lambda offset, limit: self.client.list_threads(
+                    space=self.default_space,
+                    limit=limit,
+                    offset=offset,
+                ),
+                self._normalize_thread,
+                prev_thread_ts,
+                30,
+            )
+            events.extend(thr_events)
 
         if self.sync_working_memory:
             wm = await self.client.get_working_memory(space=self.default_space)
@@ -482,13 +528,27 @@ class NowledgeMemAdapter:
             working_memory_fetched=wm_fetched,
         )
 
-    def _normalize_memory(self, item: dict[str, Any]) -> tuple[EventIn, str]:
+    def _normalize_memory(self, item: dict[str, Any]) -> tuple[EventIn | None, str]:
         mem_id = str(item.get("memory_id") or hashlib.sha256(
             json.dumps(item, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()[:16])
         occurred_at = _parse_datetime(item.get("updated_at"))
         ts_key = occurred_at.isoformat()
         unit_type = str(item.get("unit_type") or "note").strip().lower()
+        if self.sync_unit_types and unit_type not in self.sync_unit_types:
+            return None, ts_key
+
+        raw_imp = item.get("importance")
+        try:
+            imp = float(raw_imp) if raw_imp is not None else 0.5
+        except (TypeError, ValueError):
+            imp = 0.5
+        if self.min_importance > 0 and imp < self.min_importance:
+            return None, ts_key
+
+        is_push_worthy = imp >= self.push_min_importance or unit_type in {"decision", "plan"}
+        level = "info" if is_push_worthy else "debug"
+
         title = item.get("title") or ""
         content = str(item.get("content") or "").strip()
         summary = f"{title}: {content}" if title and content else (title or content or f"Memory {mem_id}")
@@ -498,7 +558,7 @@ class NowledgeMemAdapter:
             event_type=f"memory.{unit_type}"[:128],
             occurred_at=occurred_at,
             summary=summary[:2000],
-            level="info",
+            level=level,
             visibility="private",
             privacy_level="personal",
             entity_type="memory",
@@ -508,7 +568,8 @@ class NowledgeMemAdapter:
                 "memory_id": mem_id,
                 "unit_type": unit_type,
                 "labels": list(item.get("labels") or []),
-                "importance": item.get("importance"),
+                "importance": imp,
+                "retain_only": not is_push_worthy,
                 "space": item.get("space"),
             },
         )

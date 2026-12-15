@@ -38,6 +38,9 @@ sync_memories = true
 sync_threads = true
 sync_working_memory = true
 auto_distill_reviews = true
+min_importance = 0.0
+push_min_importance = 0.7
+sync_unit_types = []
 
 [[external_mcp_servers]]
 name = "example-external-mcp"

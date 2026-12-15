@@ -167,3 +167,159 @@ def test_ensure_default_workers_seeds_once(tmp_path: Path) -> None:
     updated = db.get_schedule("process-digests")
     assert updated is not None and updated["interval_seconds"] == 7200 and updated["enabled"] is False
     db.close()
+
+
+def test_nowledge_filtering_and_early_stop_pagination() -> None:
+    from zzhuan.config import ExternalMcpServer
+    from zzhuan.external_mcp import ExternalMcpProxy
+    from zzhuan.review import generate_review_report
+
+    pages_called: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/memories" and request.method == "GET":
+            offset = int(request.url.params.get("offset", "0"))
+            pages_called.append(offset)
+            return httpx.Response(
+                200,
+                json={
+                    "memories": [
+                        {
+                            "id": "m-low",
+                            "title": "Minor note",
+                            "content": "Low importance",
+                            "unit_type": "fact",
+                            "importance": 0.3,
+                            "updated_at": "2026-12-15T05:00:00Z",
+                        },
+                        {
+                            "id": "m-high",
+                            "title": "Key decision",
+                            "content": "Important rule",
+                            "unit_type": "decision",
+                            "importance": 0.9,
+                            "updated_at": "2026-12-15T06:00:00Z",
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/threads":
+            return httpx.Response(200, json={"threads": []})
+        if request.url.path == "/agent/working-memory":
+            return httpx.Response(404)
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            base_url="https://nowmem.example.invalid",
+            transport=httpx.MockTransport(handler),
+        ) as http:
+            client = NowledgeMemClient("https://nowmem.example.invalid", token="sec", client=http)
+            adapter = NowledgeMemAdapter(
+                client,
+                sync_working_memory=False,
+                min_importance=0.0,
+                push_min_importance=0.7,
+            )
+            res = await adapter.poll(cursor=None)
+            by_id = {ev.entity_id: ev for ev in res.events}
+            # Low-importance memory is retained silently (level=debug, retain_only=True)
+            assert by_id["m-low"].level == "debug"
+            assert by_id["m-low"].detail["retain_only"] is True
+            # High-importance decision is push-worthy (level=info, retain_only=False)
+            assert by_id["m-high"].level == "info"
+            assert by_id["m-high"].detail["retain_only"] is False
+            assert pages_called == [0]
+
+    asyncio.run(_run())
+
+
+def test_external_mcp_tools_discovery_and_ai_tool_loop(tmp_path: Path) -> None:
+    import json
+    from zzhuan.config import ExternalMcpServer
+    from zzhuan.external_mcp import ExternalMcpProxy
+    from zzhuan.review import generate_review_report
+
+    def mcp_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body.get("method")
+        if method == "initialize":
+            return httpx.Response(200, headers={"Mcp-Session-Id": "sid-1"}, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "tools": [
+                            {"name": "memory_search", "description": "Search memories", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+                            {"name": "memory_add", "description": "Write memory", "inputSchema": {"type": "object"}},
+                        ]
+                    },
+                },
+            )
+        if method == "tools/call":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"items": [{"id": "m-99", "content": "Rule X"}]}},
+            )
+        return httpx.Response(404)
+
+    class FakeAiGateway:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def chat_completions(self, principal: Principal, payload: dict[str, Any], *, stream: bool = False) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls == 1:
+                assert any(t["function"]["name"] == "mcp__nm__memory_search" for t in payload.get("tools", []))
+                assert not any("memory_add" in t["function"]["name"] for t in payload.get("tools", []))
+                return {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": "tc-1",
+                                "type": "function",
+                                "function": {"name": "mcp__nm__memory_search", "arguments": "{\"query\":\"Rule X\"}"},
+                            }],
+                        }
+                    }]
+                }
+            return {"choices": [{"message": {"role": "assistant", "content": "Final review citing m-99"}}]}
+
+    db = Database(tmp_path / "hub.db")
+    db.init_schema()
+    principal = Principal(
+        name="tester",
+        allowed_write_sources=frozenset(),
+        allowed_read_sources=frozenset({"*"}),
+        scopes=frozenset({"events:read", "ai:use", "mcp:read"}),
+        allowed_privacy_levels=frozenset({"public", "internal", "personal"}),
+    )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mcp_handler)) as http:
+            proxy = ExternalMcpProxy(
+                [ExternalMcpServer(name="nm", url="https://mcp.example.invalid/mcp", allowed_tools=["memory_search", "memory_add"], write_tools=["memory_add"])],
+                client=http,
+                audit=db.record_external_mcp_audit,
+            )
+            report = await generate_review_report(
+                db,
+                principal,
+                timezone.utc,
+                use_ai=True,
+                ai_gateway=FakeAiGateway(),
+                external_mcp_proxy=proxy,
+            )
+            assert report["ai_used"] is True
+            assert "m-99" in report["draft"]
+            assert report["mcp_tool_calls"] == [{"server": "nm", "tool": "memory_search", "ok": True}]
+
+    asyncio.run(_run())
+    db.close()

@@ -57,6 +57,7 @@ from zzhuan.delivery import (
     WebhookSender,
     WebhookTarget,
 )
+from zzhuan.external_mcp import ExternalMcpError, ExternalMcpProxy
 from zzhuan.governance import sanitize_event_fields
 from zzhuan.mcp import create_mcp_router
 from zzhuan.inbound_webhook import create_inbound_webhook_router
@@ -109,6 +110,9 @@ class AdminNowledgeConfig(BaseModel):
     sync_threads: bool = True
     sync_working_memory: bool = True
     auto_distill_reviews: bool = True
+    min_importance: float = Field(default=0.0, ge=0.0, le=1.0)
+    push_min_importance: float = Field(default=0.7, ge=0.0, le=1.0)
+    sync_unit_types: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_token_env_name(self) -> AdminNowledgeConfig:
@@ -264,6 +268,9 @@ def _runtime_config_payload(settings: Settings) -> dict[str, Any]:
             "sync_threads": settings.nowledge_mem.sync_threads,
             "sync_working_memory": settings.nowledge_mem.sync_working_memory,
             "auto_distill_reviews": settings.nowledge_mem.auto_distill_reviews,
+            "min_importance": settings.nowledge_mem.min_importance,
+            "push_min_importance": settings.nowledge_mem.push_min_importance,
+            "sync_unit_types": list(settings.nowledge_mem.sync_unit_types),
         },
         "webhook_targets": [
             {
@@ -355,6 +362,7 @@ def _bootstrap_credentials(settings: Settings, db: Database) -> None:
                 "deliveries:read",
                 "deliveries:write",
                 "ai:use",
+                "mcp:read",
             ],
         ))
 
@@ -418,6 +426,9 @@ def _apply_runtime_config(settings: Settings, values: dict[str, Any]) -> None:
         settings.nowledge_mem.sync_threads = parsed.nowledge_mem.sync_threads
         settings.nowledge_mem.sync_working_memory = parsed.nowledge_mem.sync_working_memory
         settings.nowledge_mem.auto_distill_reviews = parsed.nowledge_mem.auto_distill_reviews
+        settings.nowledge_mem.min_importance = parsed.nowledge_mem.min_importance
+        settings.nowledge_mem.push_min_importance = parsed.nowledge_mem.push_min_importance
+        settings.nowledge_mem.sync_unit_types = list(parsed.nowledge_mem.sync_unit_types)
     if parsed.timezone is not None:
         ZoneInfo(parsed.timezone)
         settings.timezone = parsed.timezone
@@ -912,7 +923,7 @@ async def _execute_schedule_job(
             name="scheduled-ai-review",
             allowed_write_sources=frozenset(),
             allowed_read_sources=frozenset({"*"}),
-            scopes=frozenset({"ai:use", "events:read"}),
+            scopes=frozenset({"ai:use", "events:read", "mcp:read"}),
             allowed_privacy_levels=frozenset({"public", "internal", "personal"}),
         )
         today = datetime.now(settings.zone).date()
@@ -929,6 +940,7 @@ async def _execute_schedule_job(
             use_ai=True,
             ai_gateway=getattr(app.state, "ai_gateway", None),
             model_alias=alias,
+            external_mcp_proxy=getattr(app.state, "external_mcp_proxy", None),
         )
         draft = report["draft"]
         event = EventIn(
@@ -1059,6 +1071,9 @@ def create_app(
             sync_threads=resolved_settings.nowledge_mem.sync_threads,
             sync_working_memory=resolved_settings.nowledge_mem.sync_working_memory,
             default_space=resolved_settings.nowledge_mem.default_space,
+            min_importance=resolved_settings.nowledge_mem.min_importance,
+            push_min_importance=resolved_settings.nowledge_mem.push_min_importance,
+            sync_unit_types=resolved_settings.nowledge_mem.sync_unit_types,
         )
 
     def _build_telegram_sender() -> TelegramSender:
@@ -1192,6 +1207,16 @@ def create_app(
                 if resolved_settings.helloman.base_url
                 else None
             )
+        active_db = getattr(app.state, "db", None)
+        app.state.external_mcp_proxy = (
+            ExternalMcpProxy(
+                resolved_settings.external_mcp_servers,
+                client=http_client,
+                audit=active_db.record_external_mcp_audit if active_db is not None else None,
+            )
+            if resolved_settings.external_mcp_servers
+            else None
+        )
 
     _refresh_runtime_clients()
 
@@ -1373,6 +1398,30 @@ def create_app(
                 for cred in resolved_settings.credentials
             ],
         }
+
+    @app.get("/v1/admin/external-mcp/{server_name}/tools")
+    async def list_external_mcp_tools(
+        server_name: str,
+        refresh: bool = Query(default=False),
+        principal: Principal = Depends(require_scope("admin:manage")),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        del principal
+        proxy = getattr(app.state, "external_mcp_proxy", None)
+        if proxy is None or server_name not in getattr(proxy, "servers", {}):
+            proxy = ExternalMcpProxy(
+                resolved_settings.external_mcp_servers,
+                client=app.state.http_client,
+                audit=db.record_external_mcp_audit,
+            )
+            app.state.external_mcp_proxy = proxy
+        try:
+            tools = await proxy.list_tools(server_name, refresh=refresh)
+        except ExternalMcpError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to list MCP tools: {exc}") from exc
+        return {"server": server_name, "items": tools}
 
     @app.get("/v1/admin/audit/external-mcp")
     def list_external_mcp_audit(
@@ -2010,6 +2059,7 @@ def create_app(
             use_ai=use_ai,
             ai_gateway=getattr(app.state, "ai_gateway", None),
             model_alias=model_alias,
+            external_mcp_proxy=getattr(app.state, "external_mcp_proxy", None),
         )
 
     @app.get("/v1/reports/weekly")
