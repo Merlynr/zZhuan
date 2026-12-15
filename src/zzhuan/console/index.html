@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>zZhuan · 个人数据中台</title>
+<style><!-- styles --></style>
+</head>
+<body>
+<section id="authGate">
+  <div class="gate-art"><canvas id="gateGlobe" aria-hidden="true"></canvas></div>
+  <div class="gate-form">
+    <div class="brand"><i data-icon="brand"></i>zZhuan</div>
+    <h1>个人数据中台</h1>
+    <p class="muted">使用管理员令牌访问你的数据与服务。</p>
+    <label for="gateToken">管理员 Token</label>
+    <input id="gateToken" type="password" autocomplete="off" placeholder="输入 Bearer Token" onkeydown="if(event.key==='Enter')loginFromGate()">
+    <button id="gateBtn" class="btn-primary" onclick="loginFromGate()">验证并进入</button>
+    <div id="gateErr" role="alert"></div>
+    <div class="row muted"><i data-icon="lock"></i> 令牌仅保留在当前页面的内存中</div>
+  </div>
+</section>
+<div id="appShell" class="hidden">
+  <aside id="rail">
+    <div class="brand"><i data-icon="brand"></i>zZhuan</div>
+    <nav id="mainNav" aria-label="中台导航">
+      <small>工作空间</small>
+      <button class="active" data-tab="overview"><i data-icon="grid"></i>数据总览</button>
+      <button data-tab="sources"><i data-icon="db"></i>数据源</button>
+      <button data-tab="events"><i data-icon="pulse"></i>事件与快照</button>
+      <small>服务管理</small>
+      <button data-tab="rules"><i data-icon="sliders"></i>规则与配置</button>
+      <button data-tab="delivery"><i data-icon="send"></i>投递与调度<span id="navOpsBadge" class="pill warn hidden"></span></button>
+      <button data-tab="gateway"><i data-icon="cpu"></i>AI 与 MCP</button>
+      <small>系统</small>
+      <button data-tab="ops"><i data-icon="tool"></i>运维与周报</button>
+    </nav>
+    <div id="railFoot">
+      <div class="row"><span id="connDot" class="dot"></span><span id="connText"></span></div>
+      <div id="workers"></div>
+    </div>
+    <div class="account"><b id="avatar"></b><div><strong id="user"></strong><small>管理员</small></div>
+      <button class="icon" onclick="lockApp()" aria-label="锁定" title="锁定"><i data-icon="lock"></i></button>
+    </div>
+  </aside>
+  <div id="shade" onclick="closeRail()"></div>
+  <div class="workspace">
+    <header>
+      <button class="icon menu" onclick="$('appShell').classList.toggle('expanded')" aria-label="导航"><i data-icon="menu"></i></button>
+      <div class="crumb"><i data-icon="layers"></i>个人数据中台 <span>/</span> <b id="pageName">数据总览</b></div>
+      <input id="token" type="hidden">
+      <button class="search" onclick="openCmd()" aria-label="搜索命令"><i data-icon="search"></i><span>搜索页面或命令</span><kbd>Ctrl K</kbd></button>
+      <button class="icon" onclick="toggleTheme()" title="切换主题" aria-label="切换主题"><i data-icon="sun"></i></button>
+      <button class="icon" onclick="switchTab('delivery')" title="待核查操作" aria-label="待核查操作"><i data-icon="bell"></i><span id="alarm" class="hidden"></span></button>
+      <button class="icon mobile" onclick="lockApp()" aria-label="锁定"><i data-icon="lock"></i></button>
+    </header>
+    <main>
+      <div class="headline">
+        <h1 id="heading">数据总览</h1>
+        <div class="row">
+          <span id="updated" class="muted"></span>
+          <button class="row" id="refresh" onclick="manualRefresh()"><i data-icon="refresh"></i>刷新</button>
+          <button class="btn-primary row" id="addSource" onclick="openSetup()"><i data-icon="plus"></i>接入数据源</button>
+        </div>
+      </div>
+      <section id="tab-overview" class="tab-panel">
+        <div class="metrics">
+          <button onclick="switchTab('events')"><span>事件总量</span><strong id="kpiEvents">—</strong><small title="按中台时区统计当前小时及前 23 个小时可见的事件" id="kpiDay"></small><i data-art="0"></i></button>
+          <button onclick="switchTab('sources')"><span>数据来源</span><strong id="kpiSources">—</strong><small id="kpiSync"></small><i data-art="1"></i></button>
+          <button onclick="switchTab('delivery')"><span>已投递</span><strong id="kpiDeliveries">—</strong><small id="kpiDelSub"></small><i data-art="2"></i></button>
+          <button onclick="switchTab('delivery')"><span>待核查操作</span><strong id="kpiOps">—</strong><small>外部写入确认</small><i data-art="3"></i></button>
+        </div>
+        <article class="card topology" aria-label="LIVE DATAFLOW TOPOLOGY">
+          <div class="panel-head">
+            <h2><i data-icon="network"></i>数据流拓扑</h2>
+            <div class="row">
+              <span class="legend"><em></em>已配置 <em></em>未配置</span>
+              <button class="icon" id="expandMap" onclick="expandMap()" title="展开拓扑" aria-label="展开拓扑"><i data-icon="expand"></i></button>
+            </div>
+          </div>
+          <div id="map">
+            <svg id="routes" aria-hidden="true"></svg>
+            <div class="nodes" id="inNodes"></div>
+            <button id="core" onclick="inspectNode('core')" aria-label="查看中台详情"><canvas id="globe"></canvas><strong>zZhuan</strong><span>DATA HUB</span></button>
+            <div class="nodes" id="outNodes"></div>
+          </div>
+        </article>
+        <div class="lower">
+          <article class="card">
+            <div class="panel-head">
+              <h2><i data-icon="pulse"></i>事件趋势</h2>
+              <div id="period"><button class="active" data-days="1">24 小时</button><button data-days="7">7 天</button><button data-days="30">30 天</button></div>
+            </div>
+            <div class="chart-meta" id="chartMeta"></div>
+            <div id="volumeBox"></div>
+          </article>
+          <article class="card recent">
+            <div class="panel-head"><h2><i data-icon="clock"></i>最新事件</h2><button class="link" onclick="sourceEvents('')">查看全部 <i data-icon="arrow"></i></button></div>
+            <div id="feed"></div>
+          </article>
+        </div>
+      </section>
+      <section id="tab-sources" class="tab-panel hidden">
+        <div id="domains"></div>
+        <div class="card"><div class="card-h"><h2>来源目录</h2><span class="muted">来自连接配置、同步记录和近 24 小时可见事件</span></div><div id="sourceList"></div></div>
+      </section>
+      <!-- panels -->
+    </main>
+  </div>
+</div>
+<dialog id="detail"><div class="panel-head"><h2 id="detailTitle"></h2><button class="icon" onclick="$('detail').close()" aria-label="关闭"><i data-icon="x"></i></button></div><div id="detailBody"></div></dialog>
+<!-- dialogs -->
+<script><!-- scripts --></script>
+</body>
+</html>

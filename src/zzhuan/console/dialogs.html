@@ -1,0 +1,13 @@
+<!-- Command Palette -->
+<div id="cmdModal" class="modal-bg hidden" onclick="if(event.target===this)closeCmd()">
+  <div class="modal">
+    <div class="row" style="padding:.65rem .85rem;border-bottom:1px solid var(--border)">
+      <span class="mono" style="color:var(--primary)">&gt;_</span>
+      <input id="cmdInput" placeholder="输入命令或页面名称..." style="flex:1;border:0;background:transparent" oninput="filterCmds()">
+      <button onclick="closeCmd()">ESC</button>
+    </div>
+    <div id="cmdList" style="padding:.4rem;max-height:280px;overflow-y:auto"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
