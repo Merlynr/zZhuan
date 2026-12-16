@@ -919,6 +919,10 @@ class Database:
             brief_type = detail.get("brief_type") or detail.get("type") or "daily"
             entity_id = f"{day}:{brief_type}"
             return "stock_brief", entity_id, str(detail.get("updated_at") or detail.get("revision") or "") or None, detail
+        if event.source == "stock-web" and event.event_type in {"stock.position", "position.upserted", "position.removed"}:
+            code = detail.get("code")
+            if code is not None and str(code).strip():
+                return "stock_position", str(code).strip(), str(detail.get("updated_at") or detail.get("revision") or "") or None, detail
         return None
 
     def _existing_snapshot_event(self, event: EventIn, snapshot: SnapshotResult) -> EventOut | None:

@@ -183,6 +183,7 @@ class McpContext:
     settings: Settings
     nowledge_client: NowledgeMemClientProtocol | None = None
     quest_client: HellomanQuestClientProtocol | None = None
+    stock_position_client_factory: Callable[[], Any] | None = None
     idempotency_store: IdempotencyStoreProtocol | None = None
     external_mcp_proxy: ExternalMcpProxy | None = None
     sessions: dict[str, McpSession] = field(default_factory=dict)
@@ -584,6 +585,44 @@ async def _tool_dispatch_quest(
     )
 
 
+async def _tool_sync_stock_position(
+    ctx: McpContext,
+    principal: Principal,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    if not principal.can_write_source("stock-web"):
+        raise McpToolParamError("Caller is not allowed to write source 'stock-web'")
+    operation_id = _require_write_confirmation(args)
+    action = str(args.get("action") or "").strip()
+    if action not in {"upsert", "remove"}:
+        raise McpToolParamError("action must be 'upsert' or 'remove'")
+    payload = args.get("payload")
+    if not isinstance(payload, dict) or not payload.get("code"):
+        raise McpToolParamError("payload must be an object with 'code'")
+    from zzhuan.stock_web_integration import StockWebPositionClient, execute_stock_position_op
+
+    client = (
+        ctx.stock_position_client_factory()
+        if ctx.stock_position_client_factory is not None
+        else StockWebPositionClient(
+            ctx.settings.stock_web.base_url,
+            token=ctx.settings.stock_web.resolved_token(),
+            access_client_id=ctx.settings.stock_web.resolved_access_client_id(),
+            access_client_secret=ctx.settings.stock_web.resolved_access_client_secret(),
+        )
+    )
+    if not client.base_url:
+        raise McpUpstreamUnavailableError("stock_web.base_url is not configured")
+    return await execute_stock_position_op(
+        db=ctx.db,
+        settings=ctx.settings,
+        client=client,
+        operation_id=operation_id,
+        action=action,  # type: ignore[arg-type]
+        payload=payload,
+    )
+
+
 async def _tool_save_memory(
     ctx: McpContext,
     principal: Principal,
@@ -842,6 +881,22 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
         },
         handler=_tool_save_memory,
     ),
+    "sync_stock_position": ToolDefinition(
+        name="sync_stock_position",
+        description="Idempotently upsert or remove a stock-web position through the hub.",
+        required_scope="mcp:write",
+        input_schema={
+            "type": "object",
+            "required": ["operation_id", "action", "payload", "confirmed"],
+            "properties": {
+                "operation_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["upsert", "remove"]},
+                "payload": {"type": "object"},
+                "confirmed": {"type": "boolean"},
+            },
+        },
+        handler=_tool_sync_stock_position,
+    ),
 }
 
 
@@ -902,6 +957,7 @@ def _default_get_context(request: Request) -> McpContext:
         settings=request.app.state.settings,
         nowledge_client=getattr(request.app.state, "nowledge_client", None),
         quest_client=getattr(request.app.state, "quest_client", None),
+        stock_position_client_factory=getattr(request.app.state, "stock_position_client_factory", None),
         idempotency_store=getattr(request.app.state, "idempotency_store", None),
         external_mcp_proxy=ExternalMcpProxy(
             request.app.state.settings.external_mcp_servers,

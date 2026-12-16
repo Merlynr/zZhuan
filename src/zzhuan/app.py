@@ -66,6 +66,7 @@ from zzhuan.nowledge import HellomanQuestClient, NowledgeMemClient
 from zzhuan.review import distill_review_to_nowledge, generate_review_report
 from zzhuan.scheduler import ScheduleIn, next_run
 from zzhuan.snapshot_access import query_authorized_snapshots
+from zzhuan.stock_web_integration import StockWebPositionClient, create_stock_web_router
 
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("zzhuan.access")
@@ -647,7 +648,14 @@ async def _run_stock_web_sync(
         )
         raise
 
-    governed_events = [governed for event in result.events
+    all_events = list(result.events)
+    if hasattr(adapter, "poll_positions"):
+        try:
+            all_events.extend(await adapter.poll_positions())
+        except Exception:
+            logger.debug("Optional stock-web positions poll skipped", exc_info=True)
+
+    governed_events = [governed for event in all_events
                        if (governed := _govern_payload(event, settings, db)) is not None]
     batch = db.ingest_batch_with_cursor(
         "stock-web",
@@ -1078,6 +1086,18 @@ def create_app(
             client=app.state.http_client,
         )
 
+    def _build_stock_position_client() -> StockWebPositionClient:
+        override = getattr(app.state, "stock_position_client", None)
+        if override is not None:
+            return override
+        return StockWebPositionClient(
+            resolved_settings.stock_web.base_url,
+            token=resolved_settings.stock_web.resolved_token(),
+            access_client_id=resolved_settings.stock_web.resolved_access_client_id(),
+            access_client_secret=resolved_settings.stock_web.resolved_access_client_secret(),
+            client=app.state.http_client,
+        )
+
     def _build_helloman_adapter() -> HellomanAdapter:
         override = getattr(app.state, "helloman_adapter", None)
         if override is not None:
@@ -1292,6 +1312,7 @@ def create_app(
     app.state.nowledge_client = getattr(app.state, "nowledge_client", nowledge_client)
     app.state.quest_client = getattr(app.state, "quest_client", quest_client)
     app.state.stock_adapter_factory = _build_stock_adapter
+    app.state.stock_position_client_factory = _build_stock_position_client
     app.state.helloman_adapter_factory = _build_helloman_adapter
     app.state.nowledge_adapter_factory = _build_nowledge_adapter
     app.state.telegram_sender_factory = _build_telegram_sender
@@ -1334,6 +1355,7 @@ def create_app(
             )
 
     app.include_router(create_mcp_router())
+    app.include_router(create_stock_web_router())
 
     def get_db() -> Database:
         return app.state.db

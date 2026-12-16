@@ -21,6 +21,21 @@ _LEVEL_ALIASES = {
 }
 _VALID_TASK_STATES = frozenset({"done", "undone", "cancelled"})
 
+# Extensible mapping from stock-web alert `kind` to (event_type, level, privacy_level).
+STOCK_KIND_META: dict[str, tuple[str, str, str]] = {
+    "pos_sl": ("stock.pos_sl", "error", "sensitive"),
+    "pos_time": ("stock.pos_time", "error", "sensitive"),
+    "pos_tp1": ("stock.pos_tp1", "warn", "sensitive"),
+    "pos_tp2": ("stock.pos_tp2", "warn", "sensitive"),
+    "pos_trailing": ("stock.pos_trailing", "warn", "sensitive"),
+    "pos_change": ("stock.pos_change", "info", "sensitive"),
+    "pos_new_high": ("stock.pos_new_high", "info", "sensitive"),
+    "price_buy": ("stock.price_buy", "warn", "personal"),
+    "price_tp": ("stock.price_tp", "warn", "personal"),
+    "price_sl": ("stock.price_sl", "error", "personal"),
+    "dataset_admitted": ("stock.dataset_admitted", "info", "personal"),
+}
+
 
 def _normalize_level(raw_level: Any) -> str:
     if raw_level is None:
@@ -179,6 +194,11 @@ class StockWebAdapter:
                         )
                     )
 
+                raw_reports = data.get("reports") if isinstance(data.get("reports"), list) else []
+                for report in raw_reports:
+                    if isinstance(report, dict):
+                        events.append(self._normalize_report(report, is_backfill=is_backfill))
+
                 next_cursor_raw = page.get("next_cursor")
                 if next_cursor_raw is None:
                     next_cursor_raw = page.get("cursor")
@@ -202,6 +222,66 @@ class StockWebAdapter:
             pages_fetched=pages_fetched,
         )
 
+    async def poll_positions(self) -> list[EventIn]:
+        """Poll `GET /api/positions` and normalize current holdings into snapshot events."""
+        url = f"{self.base_url}/api/positions"
+        async with _use_client(self.client, timeout=self.timeout) as client:
+            resp = await client.get(url, headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json()
+        raw_list = data.get("list") if isinstance(data, dict) else None
+        if not isinstance(raw_list, list):
+            return []
+        events: list[EventIn] = []
+        for item in raw_list:
+            if not isinstance(item, dict) or not item.get("code"):
+                continue
+            code = str(item["code"]).strip()
+            name = str(item.get("name") or code).strip()
+            shares = item.get("shares", item.get("qty", ""))
+            detail = dict(item)
+            detail["code"] = code
+            rev = hashlib.sha256(json.dumps(detail, sort_keys=True, default=str).encode()).hexdigest()[:12]
+            detail["revision"] = rev
+            events.append(
+                EventIn(
+                    source=self.source,
+                    source_event_id=f"position:{code}:{rev}"[:256],
+                    event_type="stock.position",
+                    occurred_at=_parse_datetime(item.get("updated_at") or item.get("buy_date")),
+                    summary=f"持仓 {name}({code}) 股数:{shares}"[:2000],
+                    level="info",
+                    visibility="shared",
+                    privacy_level="sensitive",
+                    detail=detail,
+                )
+            )
+        return events
+
+    def _normalize_report(self, report: dict[str, Any], *, is_backfill: bool) -> EventIn:
+        day = str(report.get("day") or report.get("report_day") or report.get("trading_date") or "").strip()
+        if not day:
+            day = datetime.now(timezone.utc).date().isoformat()
+        brief_type = str(report.get("kind") or report.get("brief_type") or "daily").strip()
+        summary = str(report.get("title") or report.get("summary") or f"行情简报 {day} ({brief_type})")
+        detail = dict(report)
+        detail["trading_date"] = day
+        detail["brief_type"] = brief_type
+        detail["is_backfill"] = is_backfill
+        rev = hashlib.sha256(json.dumps(report, sort_keys=True, default=str).encode()).hexdigest()[:12]
+        detail["revision"] = rev
+        return EventIn(
+            source=self.source,
+            source_event_id=f"brief:{day}:{brief_type}:{rev}"[:256],
+            event_type="stock.brief",
+            occurred_at=_parse_datetime(report.get("event_ts") or report.get("updated_at") or report.get("created_at")),
+            summary=summary[:2000],
+            level="info",
+            visibility="shared",
+            privacy_level="personal",
+            detail=detail,
+        )
+
     def _normalize_alert(
         self,
         uid: str,
@@ -210,10 +290,25 @@ class StockWebAdapter:
         page_gap: bool,
         is_backfill: bool,
     ) -> EventIn:
-        summary_raw = alert.get("summary") or alert.get("message") or alert.get("title") or f"Stock alert {uid}"
-        occurred_raw = alert.get("occurred_at") or alert.get("timestamp") or alert.get("time")
-        event_type = str(alert.get("event_type") or alert.get("type") or "stock.alert")[:128]
+        kind = str(alert.get("kind") or "").strip()
+        kind_type, kind_level, kind_privacy = STOCK_KIND_META.get(
+            kind,
+            (f"stock.{kind}" if kind else "stock.alert", "info", "personal"),
+        )
+        summary_raw = (
+            alert.get("summary")
+            or alert.get("message")
+            or alert.get("msg")
+            or (f"{alert.get('name', '')} {alert.get('signal', '')}".strip() or None)
+            or alert.get("title")
+            or f"Stock alert {uid}"
+        )
+        occurred_raw = alert.get("occurred_at") or alert.get("event_ts") or alert.get("timestamp") or alert.get("time")
+        event_type = str(alert.get("event_type") or alert.get("type") or kind_type)[:128]
+        raw_level = alert.get("level") or alert.get("severity")
+        level = _normalize_level(raw_level) if raw_level is not None else kind_level
         visibility = str(alert.get("visibility") or "shared")[:64]
+        privacy_level = str(alert.get("privacy_level") or kind_privacy)
 
         detail = dict(alert)
         detail["uid"] = uid
@@ -226,8 +321,9 @@ class StockWebAdapter:
             event_type=event_type,
             occurred_at=_parse_datetime(occurred_raw),
             summary=str(summary_raw)[:2000],
-            level=_normalize_level(alert.get("level") or alert.get("severity")),
+            level=level,
             visibility=visibility,
+            privacy_level=privacy_level,
             detail=detail,
         )
 
