@@ -8,7 +8,8 @@ const labels = {
   ai:['AI 网关','spark','#ad8aff'],
   mcp:['MCP 服务','cpu','#42d8ce'],
   targets:['通知与转发','send','#59adff'],
-  inbound:['Webhook 入站','hook','#f7ae58']
+  inbound:['Webhook 入站','hook','#f7ae58'],
+  'desktop-pet':['桌宠客户端','stock','#34d8b3']
 };
 const styleOf = key=>Object.hasOwn(labels,key)?labels[key]:[key,'hook','#f5ad58'];
 const number = n=>n.toLocaleString('zh-CN');
@@ -167,8 +168,9 @@ function detailAction(label,fn,primary=false){
 }
 function inspectNode(key,source){
   const o=STATE.overview;
-  const data={core:STATE.health,targets:o.targets,inbound:o.inbound_webhooks,ai:o.ai_models,mcp:o.external_mcp_servers};
+  const data={core:STATE.health,targets:o.targets,inbound:o.inbound_webhooks,ai:o.ai_models,mcp:o.external_mcp_servers,'desktop-pet':o.client_activity||{}};
   const s=source??(Object.hasOwn(data,key)?null:sourceCatalog().get(key));
+  const petEntry=Object.entries(o.client_activity||{})[0];
   const rows=s?[
     ['来源标识',key],
     ['近 24 小时可见事件',STATE.daySources?number(STATE.daySources.get(key)??0):'—'],
@@ -178,7 +180,13 @@ function inspectNode(key,source){
   ]:{
     core:[['事件总量',number(STATE.health.events_total)],['中台时区',STATE.health.timezone],['后台任务',o.enable_background_workers?'已启用':'已关闭']],
     targets:[['Telegram 机器人',o.targets.telegram_bots.length],['Webhook 目标',o.targets.webhook_targets.length]],
-    ai:[['模型别名',o.ai_models.length]],mcp:[['外部服务',o.external_mcp_servers.length],['范围','不含外部客户端访问中台的 /mcp 入口']],inbound:[['入站配置',o.inbound_webhooks.length]]
+    ai:[['模型别名',o.ai_models.length]],mcp:[['外部服务',o.external_mcp_servers.length],['范围','不含外部客户端访问中台的 /mcp 入口']],inbound:[['入站配置',o.inbound_webhooks.length]],
+    'desktop-pet':petEntry?[
+      ['客户端凭据',petEntry[0]],
+      ['最近活跃',petEntry[1].last_seen_at?new Date(petEntry[1].last_seen_at).toLocaleString('zh-CN',{timeZone:STATE.health.timezone}):'—'],
+      ['读取 / 交易次数',(petEntry[1].reads??0)+' / '+(petEntry[1].trades??0)],
+      ['最近动作',petEntry[1].last_action??'—']
+    ]:[['状态','暂无交互记录']]
   }[key];
   if(Object.hasOwn(flowDescriptions,key)&&(!s||s.config))rows.unshift(['数据方向',flowDescriptions[key]]);
   showDetail(key==='core'&&!s?'zZhuan · 中台状态':styleOf(key)[0],s??data[key],rows);

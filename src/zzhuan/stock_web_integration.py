@@ -145,6 +145,32 @@ async def execute_stock_position_op(
     )
 
 
+def _record_client_activity(
+    app_state: Any,
+    principal_name: str,
+    *,
+    kind: Literal["read", "trade"],
+    action: str,
+    code: str | None = None,
+) -> None:
+    activity = getattr(app_state, "client_activity", None)
+    if not isinstance(activity, dict):
+        activity = {}
+        app_state.client_activity = activity
+    entry = activity.setdefault(
+        principal_name,
+        {"last_seen_at": None, "reads": 0, "trades": 0, "last_action": None, "last_code": None},
+    )
+    entry["last_seen_at"] = datetime.now(timezone.utc).isoformat()
+    if kind == "read":
+        entry["reads"] += 1
+    else:
+        entry["trades"] += 1
+    entry["last_action"] = action
+    if code:
+        entry["last_code"] = code
+
+
 def create_stock_web_router() -> APIRouter:
     router = APIRouter(prefix="/v1/integrations/stock-web", tags=["stock-web"])
 
@@ -186,6 +212,7 @@ def create_stock_web_router() -> APIRouter:
             limit=100,
             offset=0,
         )
+        _record_client_activity(request.app.state, principal.name, kind="read", action="pet-state")
         return {
             "alerts": alerts,
             "reports": [{**r, "detail": r.get("payload", {})} for r in briefs["items"]],
@@ -204,7 +231,9 @@ def create_stock_web_router() -> APIRouter:
             )
         client: StockWebPositionClient = request.app.state.stock_position_client_factory()
         try:
-            return await client.fetch_market()
+            res = await client.fetch_market()
+            _record_client_activity(request.app.state, principal.name, kind="read", action="market")
+            return res
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         except UpstreamTimeoutError as exc:
@@ -227,7 +256,7 @@ def create_stock_web_router() -> APIRouter:
         settings = request.app.state.settings
         client: StockWebPositionClient = request.app.state.stock_position_client_factory()
         try:
-            return await execute_stock_position_op(
+            res = await execute_stock_position_op(
                 db=db,
                 settings=settings,
                 client=client,
@@ -235,6 +264,14 @@ def create_stock_web_router() -> APIRouter:
                 action=body.action,
                 payload=body.payload,
             )
+            _record_client_activity(
+                request.app.state,
+                principal.name,
+                kind="trade",
+                action=f"position.{body.action}",
+                code=str(body.payload.get("code") or "") or None,
+            )
+            return res
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except httpx.HTTPStatusError as exc:

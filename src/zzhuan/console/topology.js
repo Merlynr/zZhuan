@@ -8,7 +8,8 @@ const flowDescriptions = {
   inbound:'外部应用向中台上报事件',
   targets:'中台向 Telegram 或 Webhook 目标发送通知',
   ai:'中台提交模型请求，接收生成结果',
-  mcp:'中台调用外部工具，接收执行结果'
+  mcp:'中台调用外部工具，接收执行结果',
+  'desktop-pet':'桌宠从中台读取行情与告警，并幂等回写持仓交易'
 };
 function renderTopology(sources){
   const o=STATE.overview;
@@ -44,6 +45,10 @@ function renderTopology(sources){
   add('targets',...labels.targets,targets?targets+' 个目标':'未配置',targets>0,'out');
   add('ai',...labels.ai,o.ai_models.length?o.ai_models.length+' 个模型':'未配置',o.ai_models.length>0,'both');
   add('mcp','外部 MCP',...labels.mcp.slice(1),o.external_mcp_servers.length?o.external_mcp_servers.length+' 个服务':'未配置',o.external_mcp_servers.length>0,'both');
+  const petActs=Object.values(o.client_activity||{});
+  const petTotal=petActs.reduce((n,a)=>n+(a.reads||0)+(a.trades||0),0);
+  const petConfigured=petActs.length>0||o.credentials.some(c=>c.name==='desktop-pet');
+  add('desktop-pet',...labels['desktop-pet'],petTotal?number(petTotal)+' 次交互':petConfigured?'已授权待连接':'未配置',petConfigured,'both',petTotal);
   const signature=JSON.stringify(nodes);
   if(signature===STATE.topology)return;
   STATE.topology=signature;

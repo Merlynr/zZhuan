@@ -1476,6 +1476,7 @@ def create_app(
                 }
                 for cred in resolved_settings.credentials
             ],
+            "client_activity": dict(getattr(app.state, "client_activity", {})),
         }
 
     @app.get("/v1/admin/external-mcp/{server_name}/tools")
