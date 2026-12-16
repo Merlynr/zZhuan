@@ -651,7 +651,32 @@ async def _run_stock_web_sync(
     all_events = list(result.events)
     if hasattr(adapter, "poll_positions"):
         try:
-            all_events.extend(await adapter.poll_positions())
+            pos_events = await adapter.poll_positions()
+            all_events.extend(pos_events)
+            active_codes = {str(ev.detail.get("code")) for ev in pos_events if ev.detail.get("code")}
+            existing_snaps = db.snapshot_store.list(
+                allowed_sources=frozenset({"stock-web"}),
+                allowed_privacy_levels=frozenset({"public", "internal", "personal", "sensitive", "secret"}),
+                source="stock-web",
+                entity_type="stock_position",
+                limit=200,
+                offset=0,
+            )["items"]
+            for snap in existing_snaps:
+                payload = snap.payload if hasattr(snap, "payload") else snap.get("payload", {})
+                code = snap.entity_id if hasattr(snap, "entity_id") else snap.get("entity_id")
+                if code and code not in active_codes and payload.get("action") != "remove":
+                    all_events.append(EventIn(
+                        source="stock-web",
+                        source_event_id=f"position:removed:{code}:{int(time.time())}"[:256],
+                        event_type="position.removed",
+                        occurred_at=datetime.now(timezone.utc),
+                        summary=f"持仓已平仓: {code}",
+                        level="info",
+                        visibility="shared",
+                        privacy_level="sensitive",
+                        detail={"code": code, "action": "remove", "revision": str(int(time.time()))},
+                    ))
         except Exception:
             logger.debug("Optional stock-web positions poll skipped", exc_info=True)
 
