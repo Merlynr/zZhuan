@@ -27,6 +27,18 @@ On subsequent upgrades, running `./deploy.sh` again automatically runs `git pull
 
 The script selects an available local host port if the default port is occupied and records it as `ZZHUAN_HOST_PORT` in `.env`. The default bind address remains `127.0.0.1`; use Cloudflare Tunnel for remote access. If the script creates the files, inspect and customize them before enabling any live source or delivery target.
 
+### 2.1 Tag-Based Auto-Upgrade & Release Policy (For Operators & Future AI Releases)
+
+Production upgrades are **gated by Git tags (`v*.*.*`)**, not raw `master` commits:
+
+- **Publishing a release**: Commit and push code to `master` first, then create and push a semantic version tag (`git tag vX.Y.Z && git push origin vX.Y.Z`).
+- **Auto-upgrade with backup & rollback**: Run `./deploy.sh --watch-tag` via cron (e.g. every 5 minutes). It fetches `origin` tags, compares the latest `v*.*.*` tag with `.deployed_tag`, backs up SQLite, rebuilds the container, verifies `/health`, and **automatically rolls back** to the previous commit if the build or health check fails.
+- **Manual specific-tag deploy**: `./deploy.sh --tag vX.Y.Z`
+
+```cron
+*/5 * * * * /path/to/zZhuan/deploy.sh --watch-tag >> /var/log/zzhuan-upgrade.log 2>&1
+```
+
 Both `.env` and `config.local.toml` are listed in `.gitignore` and must stay outside version control. You can prepare them manually instead:
 
 1. **Create `config.local.toml`** from `config.example.toml`:

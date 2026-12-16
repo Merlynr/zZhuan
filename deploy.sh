@@ -8,16 +8,27 @@ cd "$ROOT_DIR"
 ORIG_ARGS=("$@")
 DO_PULL=true
 DO_BACKUP=true
+WATCH_TAG=false
+TARGET_TAG=""
 
 while (($# > 0)); do
   case "$1" in
     --no-pull) DO_PULL=false ;;
     --no-backup) DO_BACKUP=false ;;
+    --watch-tag) WATCH_TAG=true; DO_PULL=false ;;
+    --tag)
+      shift
+      [[ $# -gt 0 ]] || { printf '缺少 --tag 参数值\n' >&2; exit 1; }
+      TARGET_TAG="$1"
+      DO_PULL=false
+      ;;
     -h|--help)
       cat <<'EOF'
-用法: ./deploy.sh [--no-pull] [--no-backup]
+用法: ./deploy.sh [--no-pull] [--no-backup] [--watch-tag] [--tag vX.Y.Z]
   --no-pull    跳过 git pull --ff-only（使用当前本地代码部署）
   --no-backup  跳过升级前的 SQLite 在线备份
+  --watch-tag  定时检测远端最新 v*.*.* 标签，有新版本时自动升级并在失败时回滚
+  --tag TAG    部署指定 Git 标签（如 v1.2.0），失败时自动回滚到上一版本
 EOF
       exit 0
       ;;
@@ -38,7 +49,44 @@ command -v docker >/dev/null 2>&1 || fail "未找到 Docker，请先安装并启
 docker compose version >/dev/null 2>&1 || fail "需要 Docker Compose v2（docker compose）。"
 docker info >/dev/null 2>&1 || fail "无法连接 Docker Engine；请启动 Docker 服务后重试。"
 
-if [[ "$DO_PULL" == true && -d .git ]] && command -v git >/dev/null 2>&1; then
+PREV_REF=""
+STASHED=false
+TAG_FILE="$ROOT_DIR/.deployed_tag"
+
+restore_stash() {
+  if [[ "$STASHED" == true ]]; then
+    git stash pop -q || true
+    STASHED=false
+  fi
+}
+
+if [[ "$WATCH_TAG" == true || -n "$TARGET_TAG" ]]; then
+  command -v git >/dev/null 2>&1 || fail "未找到 git。"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$ROOT_DIR/.deploy.lock"
+    flock -n 9 || { printf '已有部署任务在运行，跳过本次检查。\n'; exit 0; }
+  fi
+  git fetch --tags --force origin || fail "git fetch --tags 失败。"
+  if [[ "$WATCH_TAG" == true ]]; then
+    TARGET_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
+    [[ -n "$TARGET_TAG" ]] || { printf '远端暂无 v*.*.* 发布标签，跳过。\n'; exit 0; }
+    current_tag=""
+    [[ -f "$TAG_FILE" ]] && current_tag="$(tr -d '[:space:]' < "$TAG_FILE")"
+    [[ -n "$current_tag" ]] || current_tag="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+    if [[ "$TARGET_TAG" == "$current_tag" ]]; then
+      exit 0
+    fi
+    printf '发现新版本标签：%s（当前：%s），准备升级……\n' "$TARGET_TAG" "${current_tag:-none}"
+  else
+    git rev-parse -q --verify "refs/tags/$TARGET_TAG" >/dev/null || fail "找不到标签：$TARGET_TAG"
+  fi
+  PREV_REF="$(git rev-parse HEAD)"
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    git stash push -q -m "deploy-autostash" && STASHED=true
+  fi
+  git checkout --detach "$TARGET_TAG" || { restore_stash; fail "切换到标签 $TARGET_TAG 失败。"; }
+  restore_stash
+elif [[ "$DO_PULL" == true && -d .git ]] && command -v git >/dev/null 2>&1; then
   if git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
     if ! git diff --quiet || ! git diff --cached --quiet; then
       fail "检测到未提交的本地代码改动，请先提交/暂存后再升级，或使用 ./deploy.sh --no-pull。"
@@ -149,11 +197,25 @@ if [[ "$DO_BACKUP" == true && -n "$running_id" ]]; then
   fi
 fi
 
+rollback_on_failure() {
+  local reason="$1"
+  if [[ -n "$PREV_REF" ]]; then
+    printf '升级失败（%s），正在回滚到上一版本 %s……\n' "$reason" "$PREV_REF" >&2
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+      git stash push -q -m "deploy-autostash" && STASHED=true
+    fi
+    git checkout --detach "$PREV_REF" || true
+    restore_stash
+    dc up -d --build || true
+  fi
+  fail "$reason"
+}
+
 printf '正在构建并启动 zZhuan……\n'
-dc up -d --build
+dc up -d --build || rollback_on_failure "Docker 构建或启动失败。"
 
 container_id="$(dc ps -q zzhuan)"
-[[ -n "$container_id" ]] || fail "容器未创建；请运行 docker compose logs --tail=100 zzhuan 查看原因。"
+[[ -n "$container_id" ]] || rollback_on_failure "容器未创建；请运行 docker compose logs --tail=100 zzhuan 查看原因。"
 
 healthy=false
 for _ in {1..60}; do
@@ -164,14 +226,18 @@ for _ in {1..60}; do
   fi
   if [[ "$state" == "exited" || "$state" == "dead" ]]; then
     dc logs --tail=100 zzhuan >&2
-    fail "容器状态为 $state。"
+    rollback_on_failure "容器状态为 $state。"
   fi
   sleep 2
 done
 
 if [[ "$healthy" != true ]]; then
   dc logs --tail=100 zzhuan >&2
-  fail "等待健康检查超时。"
+  rollback_on_failure "等待健康检查超时。"
+fi
+
+if [[ -n "$TARGET_TAG" ]]; then
+  printf '%s\n' "$TARGET_TAG" > "$TAG_FILE"
 fi
 
 printf '服务已就绪：http://127.0.0.1:%s/health\n' "$host_port"
