@@ -171,7 +171,7 @@ def create_stock_web_router() -> APIRouter:
         )
         alerts = [sanitize_event_fields(item, principal.allowed_event_fields) for item in events["items"]]
         briefs = query_authorized_snapshots(
-            db,
+            db.snapshot_store,
             principal=principal,
             source="stock-web",
             entity_type="stock_brief",
@@ -179,7 +179,7 @@ def create_stock_web_router() -> APIRouter:
             offset=0,
         )
         positions = query_authorized_snapshots(
-            db,
+            db.snapshot_store,
             principal=principal,
             source="stock-web",
             entity_type="stock_position",
@@ -188,8 +188,8 @@ def create_stock_web_router() -> APIRouter:
         )
         return {
             "alerts": alerts,
-            "reports": briefs["items"],
-            "positions": positions["items"],
+            "reports": [{**r, "detail": r.get("payload", {})} for r in briefs["items"]],
+            "positions": [{**p, "detail": p.get("payload", {})} for p in positions["items"]],
         }
 
     @router.get("/market")
