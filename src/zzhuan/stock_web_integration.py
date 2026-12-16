@@ -209,6 +209,7 @@ def create_stock_web_router() -> APIRouter:
         )
         positions_list: list[dict[str, Any]] | None = None
         reviews_list: list[dict[str, Any]] = []
+        trades_list: list[dict[str, Any]] = []
         live_meta: dict[str, Any] = {}
         try:
             client: StockWebPositionClient = request.app.state.stock_position_client_factory()
@@ -225,6 +226,7 @@ def create_stock_web_router() -> APIRouter:
                         if isinstance(p, dict) and p.get("code")
                     ]
                     reviews_list = [r for r in (live_pos.get("reviews") or []) if isinstance(r, dict)]
+                    trades_list = [t for t in (live_pos.get("trades") or []) if isinstance(t, dict)]
         except Exception:
             pass
 
@@ -246,6 +248,7 @@ def create_stock_web_router() -> APIRouter:
             "reports": [{**r, "detail": r.get("payload", {})} for r in briefs["items"]],
             "positions": positions_list,
             "reviews": reviews_list,
+            "trades": trades_list,
         }
 
     @router.get("/market")
