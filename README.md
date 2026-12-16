@@ -27,7 +27,21 @@ flowchart LR
 
 ---
 
-## 2. 核心能力
+## 2. 界面预览
+
+### 单 Token 登录页（`/admin`）
+输入管理员 Bearer Token 即可解锁控制面（HTTPS 下支持 24 小时可撤销持久化会话，随时可点击左下角锁定退出）。
+
+![zZhuan 登录页](docs/images/admin-login.png)
+
+### 数据总览与实时拓扑
+集中展示事件总量、活跃数据源、投递状态与待核查操作；交互式数据流拓扑直观呈现 `stock-web`、`helloman`、`Nowledge Mem` 与下游通知、AI 网关、外部 MCP 及「桌宠客户端」的双向联通状态，点击任意节点即可下钻查看详情。
+
+![zZhuan 数据总览与拓扑](docs/images/admin-overview.png)
+
+---
+
+## 3. 核心能力
 
 - **统一接入与幂等去重**：支持应用主动 `POST /v1/events`、HMAC 签名入站 Webhook，以及可注册的后台轮询适配器（`stock-web`、`helloman`、`nowledge-mem`）。基于 `(source, source_event_id)` 去重，内容冲突返回 `409`。
 - **实体快照（Snapshot）**：自动维护可变实体的最新状态（如 `helloman/quest/<id>`、`stock-web/brief/<day>:<kind>`、`stock-web/position/<code>`），支持变更对比与关联查询。
