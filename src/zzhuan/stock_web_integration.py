@@ -74,6 +74,9 @@ class StockWebPositionClient:
     async def fetch_market(self) -> dict[str, Any]:
         return await self._request("GET", "/api/market/overview")
 
+    async def fetch_monitor_state(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/monitor/state?pet=1")
+
     async def fetch_positions(self) -> dict[str, Any]:
         return await self._request("GET", "/api/positions")
 
@@ -175,7 +178,7 @@ def create_stock_web_router() -> APIRouter:
     router = APIRouter(prefix="/v1/integrations/stock-web", tags=["stock-web"])
 
     @router.get("/pet-state")
-    def get_pet_state(
+    async def get_pet_state(
         request: Request,
         limit: int = Query(default=50, ge=1, le=200),
         principal: Principal = Depends(require_scope("events:read")),
@@ -204,19 +207,45 @@ def create_stock_web_router() -> APIRouter:
             limit=5,
             offset=0,
         )
-        positions = query_authorized_snapshots(
-            db.snapshot_store,
-            principal=principal,
-            source="stock-web",
-            entity_type="stock_position",
-            limit=100,
-            offset=0,
-        )
+        positions_list: list[dict[str, Any]] | None = None
+        reviews_list: list[dict[str, Any]] = []
+        live_meta: dict[str, Any] = {}
+        try:
+            client: StockWebPositionClient = request.app.state.stock_position_client_factory()
+            if client.base_url:
+                live_state = await client.fetch_monitor_state()
+                for key in ("enabled", "trading_session", "holiday_closed", "market_status", "last_scan", "pet_scan", "watchlist"):
+                    if key in live_state:
+                        live_meta[key] = live_state[key]
+                if "sensitive" in principal.allowed_privacy_levels:
+                    live_pos = await client.fetch_positions()
+                    positions_list = [
+                        {"entity_id": p.get("code"), "detail": p, "payload": p}
+                        for p in (live_pos.get("list") or [])
+                        if isinstance(p, dict) and p.get("code")
+                    ]
+                    reviews_list = [r for r in (live_pos.get("reviews") or []) if isinstance(r, dict)]
+        except Exception:
+            pass
+
+        if positions_list is None:
+            positions = query_authorized_snapshots(
+                db.snapshot_store,
+                principal=principal,
+                source="stock-web",
+                entity_type="stock_position",
+                limit=100,
+                offset=0,
+            )
+            positions_list = [{**p, "detail": p.get("payload", {})} for p in positions["items"]]
+
         _record_client_activity(request.app.state, principal.name, kind="read", action="pet-state")
         return {
+            **live_meta,
             "alerts": alerts,
             "reports": [{**r, "detail": r.get("payload", {})} for r in briefs["items"]],
-            "positions": [{**p, "detail": p.get("payload", {})} for p in positions["items"]],
+            "positions": positions_list,
+            "reviews": reviews_list,
         }
 
     @router.get("/market")
