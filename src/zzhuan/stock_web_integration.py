@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from zzhuan.auth import Principal, require_scope
 from zzhuan.db import Database, EventIn
 from zzhuan.governance import govern_event, sanitize_event_fields
+from zzhuan.mcp import IdempotencyConflictError
 from zzhuan.nowledge import UpstreamTimeoutError
 from zzhuan.snapshot_access import query_authorized_snapshots
 
@@ -304,7 +305,7 @@ def create_stock_web_router() -> APIRouter:
                 code=str(body.payload.get("code") or "") or None,
             )
             return res
-        except ValueError as exc:
+        except (IdempotencyConflictError, ValueError) as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except httpx.HTTPStatusError as exc:
             raise HTTPException(

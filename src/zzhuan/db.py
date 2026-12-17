@@ -551,10 +551,62 @@ class Database:
                         expires_at INTEGER NOT NULL
                     )""")
                     self._insert_schema_migration(15, "admin_sessions")
+                if not self._schema_migration_applied(16):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS pet_receipts (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL,
+                        message TEXT NOT NULL, received INTEGER NOT NULL,
+                        UNIQUE(owner, message)
+                    )""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS pet_receipts_cursor ON pet_receipts(owner, seq)")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS pet_receipts_expiry ON pet_receipts(received)")
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS pet_diaries (
+                        owner TEXT PRIMARY KEY, version TEXT NOT NULL, content TEXT NOT NULL
+                    )""")
+                    self._insert_schema_migration(16, "pet_sync")
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def sync_pet(self, owner: str, *, receipts: dict[str, int] | None, cursor: int,
+                 diary_version: str | None, diary: str | None, now: int) -> dict[str, Any]:
+        """A stale diary writer gets the current document to merge locally. Reads only grow."""
+        result: dict[str, Any] = {}
+        with self._lock:
+            conn = self._conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if receipts is not None:
+                    cutoff = now - 30 * 86400
+                    conn.execute("DELETE FROM pet_receipts WHERE received <= ?", (cutoff,))
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO pet_receipts(owner,message,received) VALUES(?,?,?)",
+                        [(owner, key, ts) for key, ts in receipts.items() if cutoff < ts <= now + 300],
+                    )
+                    rows = conn.execute(
+                        "SELECT seq,message,received FROM pet_receipts WHERE owner=? AND seq>? ORDER BY seq LIMIT 1001",
+                        (owner, cursor),
+                    ).fetchall()
+                    page = rows[:1000]
+                    result.update(receipts={r["message"]: r["received"] for r in page},
+                                  cursor=page[-1]["seq"] if page else cursor, more=len(rows) > 1000)
+                if diary_version is not None:
+                    row = conn.execute("SELECT version,content FROM pet_diaries WHERE owner=?", (owner,)).fetchone()
+                    version = row["version"] if row else ""
+                    if version != diary_version:
+                        if row:
+                            result["diary"] = json.loads(row["content"])
+                    elif diary is not None:
+                        version = hashlib.sha256(diary.encode()).hexdigest()
+                        conn.execute("""INSERT INTO pet_diaries(owner,version,content) VALUES(?,?,?)
+                            ON CONFLICT(owner) DO UPDATE SET version=excluded.version,content=excluded.content""",
+                            (owner, version, diary))
+                    result["diary_version"] = version
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return result
 
     def _schema_migration_applied(self, version: int) -> bool:
         return self._conn.execute(

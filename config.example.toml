@@ -85,7 +85,7 @@ topic_id = 42
 name = "sim-webhook"
 url = "https://example.invalid/webhook"
 
-# Available scopes: events:write, events:read, deliveries:read, deliveries:write, mcp:write, ai:use, admin:manage (or "*" for all)
+# Available scopes: events:write, events:read, pet:sync, deliveries:read, deliveries:write, mcp:write, ai:use, admin:manage (or "*" for all)
 # Grant `admin:manage` only to operator credentials authorized to call `/v1/admin/backup` and `/v1/admin/retention/prune`.
 [[credentials]]
 name = "sim-app"
@@ -103,6 +103,15 @@ allowed_event_fields = ["id", "source", "source_event_id", "event_type", "occurr
 # allowed_write_sources = ["*"]
 # allowed_read_sources = ["*"]
 # scopes = ["admin:manage"]
+
+# Optional private Xiaoman profile. Use the same credential on your own devices only.
+# [[credentials]]
+# name = "xiaoman"
+# token_env = "ZZHUAN_XIAOMAN_TOKEN"
+# allowed_read_sources = ["stock-web"]
+# allowed_privacy_levels = ["public", "internal", "personal", "sensitive"]
+# allowed_event_fields = ["*"]
+# scopes = ["events:read", "pet:sync"]
 
 [[forward_rules]]
 name = "sim-webhook"

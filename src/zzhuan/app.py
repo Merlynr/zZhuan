@@ -67,6 +67,7 @@ from zzhuan.review import distill_review_to_nowledge, generate_review_report
 from zzhuan.scheduler import ScheduleIn, next_run
 from zzhuan.snapshot_access import query_authorized_snapshots
 from zzhuan.stock_web_integration import StockWebPositionClient, create_stock_web_router
+from zzhuan.pet_sync import router as pet_sync_router
 
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("zzhuan.access")
@@ -1266,7 +1267,7 @@ def create_app(
 
     app = FastAPI(
         title="zZhuan Personal Information Hub",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     def _refresh_runtime_clients() -> None:
@@ -1381,6 +1382,7 @@ def create_app(
 
     app.include_router(create_mcp_router())
     app.include_router(create_stock_web_router())
+    app.include_router(pet_sync_router)
 
     def get_db() -> Database:
         return app.state.db

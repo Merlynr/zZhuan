@@ -84,7 +84,7 @@ class ExternalMcpProxy:
             "params": {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "zzhuan", "version": "0.1.0"},
+                "clientInfo": {"name": "zzhuan", "version": "0.2.0"},
             },
         }
         try:

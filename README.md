@@ -101,6 +101,7 @@ docker compose -f docker-compose.yml -f docker-compose.cloudflare.yml up -d --bu
 | `GET /v1/events` / `/search` | `events:read` | 分页过滤与 FTS5 trigram 中文摘要检索 |
 | `GET /v1/snapshots` | `events:read` | 查询实体最新快照 |
 | `GET /v1/integrations/stock-web/pet-state` | `events:read` | 桌宠聚合视图（实时盘中状态、告警、简报、持仓与已平仓记录） |
+| `POST /v1/integrations/stock-web/pet-sync` | `pet:sync` | [小满多电脑同步](docs/pet-sync.md)（已读、风险确认、日记与成长） |
 | `POST /v1/integrations/stock-web/positions` | `events:write` | 经中台幂等回写 `stock-web` 建仓/买卖/平仓 |
 | `POST /mcp` | `events:read` / `mcp:write` | Streamable HTTP MCP 服务端点 |
 | `POST /v1/chat/completions` | `ai:use` | 集中式 OpenAI 兼容 AI 代理 |
