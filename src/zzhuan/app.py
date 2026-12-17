@@ -68,6 +68,7 @@ from zzhuan.scheduler import ScheduleIn, next_run
 from zzhuan.snapshot_access import query_authorized_snapshots
 from zzhuan.stock_web_integration import StockWebPositionClient, create_stock_web_router
 from zzhuan.pet_sync import router as pet_sync_router
+from zzhuan.pet_access import access_overview, legacy_pet, router as pet_access_router
 
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("zzhuan.access")
@@ -1193,7 +1194,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = Database(resolved_settings.db_path)
-        db.init_schema()
+        db.init_schema(legacy_pet=legacy_pet(resolved_settings))
         active_admin_config = db.get_active_admin_config()
         if active_admin_config is not None:
             try:
@@ -1267,7 +1268,7 @@ def create_app(
 
     app = FastAPI(
         title="zZhuan Personal Information Hub",
-        version="0.2.0",
+        version="0.2.1",
         lifespan=lifespan,
     )
     def _refresh_runtime_clients() -> None:
@@ -1383,6 +1384,7 @@ def create_app(
     app.include_router(create_mcp_router())
     app.include_router(create_stock_web_router())
     app.include_router(pet_sync_router)
+    app.include_router(pet_access_router)
 
     def get_db() -> Database:
         return app.state.db
@@ -1493,6 +1495,7 @@ def create_app(
                 }
                 for srv in resolved_settings.external_mcp_servers
             ],
+            "pet_access": access_overview(resolved_settings, db),
             "credentials": [
                 {
                     "name": cred.name,

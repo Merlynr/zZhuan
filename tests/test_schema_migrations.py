@@ -58,7 +58,7 @@ def test_stage5_database_migrates_once_and_survives_restart(tmp_path: Path) -> N
         (10, "admin_runtime_config_history"), (11, "external_mcp_audit"),
         (12, "event_summary_fts5_trigram"),
         (13, "one_time_bootstrap_credentials"), (14, "admin_secrets"), (15, "admin_sessions"),
-        (16, "pet_sync"),
+        (16, "pet_sync"), (17, "pet_access"),
     ]
 
     # Replaying a migrated legacy event remains idempotent despite the server-owned expiry.
@@ -84,7 +84,7 @@ def test_stage5_database_migrates_once_and_survives_restart(tmp_path: Path) -> N
         (10, "admin_runtime_config_history"), (11, "external_mcp_audit"),
         (12, "event_summary_fts5_trigram"),
         (13, "one_time_bootstrap_credentials"), (14, "admin_secrets"), (15, "admin_sessions"),
-        (16, "pet_sync"),
+        (16, "pet_sync"), (17, "pet_access"),
     ]
     reopened_event = reopened.query_events(
         allowed_sources=frozenset({"legacy"}), zone=ZoneInfo("UTC")
@@ -97,7 +97,7 @@ def test_fresh_schema_records_all_migrations_once(tmp_path: Path) -> None:
     db = Database(tmp_path / "fresh.db")
     db.init_schema()
     db.init_schema()
-    assert db._conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 16
+    assert db._conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 17
     assert {row["name"] for row in db._conn.execute("PRAGMA table_info(events)")} >= {
         "privacy_level", "retention_class", "expires_at", "tags_json", "hop_count"
     }

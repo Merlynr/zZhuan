@@ -205,7 +205,7 @@ class Database:
         with self._lock:
             self._conn.close()
 
-    def init_schema(self) -> None:
+    def init_schema(self, *, legacy_pet: str | None = None) -> None:
         with self._lock:
             self._conn.executescript(
                 """
@@ -551,7 +551,8 @@ class Database:
                         expires_at INTEGER NOT NULL
                     )""")
                     self._insert_schema_migration(15, "admin_sessions")
-                if not self._schema_migration_applied(16):
+                upgrading_pet = self._schema_migration_applied(16)
+                if not upgrading_pet:
                     self._conn.execute("""CREATE TABLE IF NOT EXISTS pet_receipts (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL,
                         message TEXT NOT NULL, received INTEGER NOT NULL,
@@ -563,10 +564,40 @@ class Database:
                         owner TEXT PRIMARY KEY, version TEXT NOT NULL, content TEXT NOT NULL
                     )""")
                     self._insert_schema_migration(16, "pet_sync")
+                if not self._schema_migration_applied(17):
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS pet_access (
+                        name TEXT PRIMARY KEY, enabled INTEGER NOT NULL, token_hash TEXT,
+                        actor TEXT NOT NULL, updated_at TEXT NOT NULL, origin TEXT NOT NULL
+                    )""")
+                    if upgrading_pet and legacy_pet:
+                        self._conn.execute("""INSERT OR IGNORE INTO pet_access
+                            (name,enabled,actor,updated_at,origin) VALUES(?,1,'migration',?,'upgrade')""",
+                            (legacy_pet, _utc_now_iso()))
+                    self._insert_schema_migration(17, "pet_access")
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def pet_access(self, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM pet_access WHERE name=?", (name,)).fetchone()
+            return dict(row) if row else None
+
+    def set_pet_access(self, name: str, enabled: bool, actor: str, *,
+                       token_hash: str | None = None, managed: bool = False,
+                       expected: str | None = None) -> bool:
+        with self._lock:
+            # Compare revisions so a stale tab cannot overwrite a newly issued token.
+            if expected is None:
+                result = self._conn.execute("""INSERT OR IGNORE INTO pet_access
+                    (name,enabled,token_hash,actor,updated_at,origin) VALUES(?,?,?,?,?,?)""",
+                    (name, enabled, token_hash, actor, _utc_now_iso(), "managed" if managed else "admin"))
+            else:
+                result = self._conn.execute("""UPDATE pet_access SET
+                    enabled=?,token_hash=?,actor=?,updated_at=?,origin=? WHERE name=? AND updated_at=?""",
+                    (enabled, token_hash, actor, _utc_now_iso(), "managed" if managed else "admin", name, expected))
+            return result.rowcount == 1
 
     def sync_pet(self, owner: str, *, receipts: dict[str, int] | None, cursor: int,
                  diary_version: str | None, diary: str | None, now: int) -> dict[str, Any]:

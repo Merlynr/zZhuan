@@ -241,6 +241,7 @@ if [[ -n "$TARGET_TAG" ]]; then
 fi
 
 printf '服务已就绪：http://127.0.0.1:%s/health\n' "$host_port"
+printf '小满多电脑同步：启动时自动迁移符合条件的旧桌宠凭据。请在中台「运维与周报 → 小满」查看授权或生成专用 Token。\n'
 
 TOKEN_MARKER="$ROOT_DIR/.bootstrap-tokens-shown"
 if [[ ! -f "$TOKEN_MARKER" ]]; then

@@ -15,6 +15,7 @@ from zzhuan.auth import Principal, require_scope
 from zzhuan.db import Database, EventIn
 from zzhuan.governance import govern_event, sanitize_event_fields
 from zzhuan.mcp import IdempotencyConflictError
+from zzhuan.pet_access import require_pet_scope
 from zzhuan.nowledge import UpstreamTimeoutError
 from zzhuan.snapshot_access import query_authorized_snapshots
 
@@ -182,7 +183,7 @@ def create_stock_web_router() -> APIRouter:
     async def get_pet_state(
         request: Request,
         limit: int = Query(default=50, ge=1, le=200),
-        principal: Principal = Depends(require_scope("events:read")),
+        principal: Principal = Depends(require_pet_scope("events:read")),
     ) -> dict[str, Any]:
         if not principal.can_read_source("stock-web"):
             raise HTTPException(
@@ -255,7 +256,7 @@ def create_stock_web_router() -> APIRouter:
     @router.get("/market")
     async def get_market_overview(
         request: Request,
-        principal: Principal = Depends(require_scope("events:read")),
+        principal: Principal = Depends(require_pet_scope("events:read")),
     ) -> dict[str, Any]:
         if not principal.can_read_source("stock-web"):
             raise HTTPException(

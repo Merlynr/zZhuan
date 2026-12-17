@@ -9,7 +9,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from zzhuan.auth import Principal, require_scope
+from zzhuan.auth import Principal
+from zzhuan.pet_access import require_pet_scope
 
 router = APIRouter(prefix="/v1/integrations/stock-web", tags=["stock-web"])
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -58,7 +59,7 @@ class SyncRequest(StrictModel):
 
 @router.post("/pet-sync")
 def sync_pet(request: Request, body: SyncRequest,
-             principal: Principal = Depends(require_scope("pet:sync"))) -> dict:
+             principal: Principal = Depends(require_pet_scope("pet:sync"))) -> dict:
     if (not principal.name.strip() or not principal.can_read_source("stock-web")
             or "personal" not in principal.allowed_privacy_levels):
         raise HTTPException(403, "Pet sync requires stock-web and personal access")

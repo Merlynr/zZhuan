@@ -247,7 +247,7 @@ export MCP_TOKEN="your-bearer-token"
 
 The built-in adapter polls stock-web's `GET /api/monitor/state?pet=1&cursor=...`, reads its paginated records from the nested `feed.items` response, normalizes alerts into `stock-web` events, and deduplicates them by `uid`. The first poll backfills existing alerts without forwarding them. Later alerts are eligible for configured forward rules.
 
-For the optional Xiaoman multi-device feature, see [deployment, permissions and merge rules](docs/pet-sync.md). Schema migration 16 runs at startup. Grant `pet:sync` only to the personal desktop credential.
+For the optional Xiaoman multi-device feature, see [deployment, permissions and merge rules](docs/pet-sync.md). Migration 17 runs once at startup and enables synchronization for a single unambiguous legacy desktop credential on v0.2.0 upgrades. Manage access in **运维与周报 → 小满 · 多电脑同步** without editing TOML or restarting. Grant `pet:sync` only to a personal desktop credential.
 
 If stock-web is protected by Cloudflare Access, create a dedicated Service Token for zZhuan and add it to the existing stock-web Access application's Service Auth policy. Keep the token secret on the zZhuan host; do not reuse another application's token. The adapter sends Access credentials using `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers. The stock-web monitor endpoint itself does not validate the optional `Authorization: Bearer` header in its application code, so `STOCK_WEB_TOKEN` alone does not replace Cloudflare Access.
 

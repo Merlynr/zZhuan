@@ -196,6 +196,7 @@ function inspectNode(key,source){
   }else if(key==='ai'||key==='mcp')detailAction('查看网关',()=>switchTab('gateway'),true);
   else if(key==='targets')detailAction('查看投递队列',()=>switchTab('delivery'),true);
   else if(key==='inbound')detailAction('查看数据源',()=>switchTab('sources'),true);
+  else if(key==='desktop-pet')detailAction('管理小满授权',()=>switchTab('ops'),true);
   detailAction('管理配置',()=>switchTab('rules'));
 }
 function sourceEvents(key){

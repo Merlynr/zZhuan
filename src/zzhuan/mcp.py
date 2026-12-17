@@ -1040,7 +1040,7 @@ def create_mcp_router(
                     {
                         "protocolVersion": protocol_version,
                         "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": "zzhuan-mcp", "version": "0.2.0"},
+                        "serverInfo": {"name": "zzhuan-mcp", "version": "0.2.1"},
                     },
                 ),
                 accept_sse=accept_sse,

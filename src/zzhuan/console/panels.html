@@ -153,6 +153,15 @@
 
   <!-- TAB 6: OPS & REPORTS -->
   <section id="tab-ops" class="tab-panel hidden">
+    <section class="card pet-access" aria-labelledby="petHeading">
+      <div class="card-h">
+        <h2 class="card-title" id="petHeading">小满 · 多电脑同步</h2>
+        <span class="muted">授权立即生效，无需重启</span>
+      </div>
+      <p>各台电脑在「连接设置」填写 <strong id="petHost" class="mono"></strong> 和同一份中台 Token，清空 Client ID / Secret，勾选需要同步的项目。</p>
+      <div id="petAccounts"></div>
+      <p class="muted">有桌宠专用凭据时，建议直接开启同步，保留原账号的已读和日记。请勿授权多人共用的凭据。</p>
+    </section>
     <div class="grid g2">
       <div class="card">
         <div class="card-h"><h2 class="card-title">SQLite WAL 在线备份与过期清理</h2></div>

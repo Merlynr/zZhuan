@@ -30,6 +30,8 @@ async function lockApp(){
   clearInterval(STATE.liveTimer);
   $('toast').classList.add('hidden');
   $('detail').close();
+  $('petSecret').close();
+  $('petToken').value='';
   closeCmd();
   $('appShell').classList.add('hidden');
   $('authGate').classList.remove('hidden');

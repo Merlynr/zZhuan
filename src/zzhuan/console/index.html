@@ -110,6 +110,13 @@
   </div>
 </div>
 <dialog id="detail" aria-labelledby="detailTitle"><div class="panel-head"><h2 id="detailTitle"></h2><button class="icon" onclick="$('detail').close()" aria-label="关闭"><i data-icon="x"></i></button></div><div id="detailBody"></div></dialog>
+<dialog id="petSecret" aria-labelledby="petSecretTitle">
+  <h2 id="petSecretTitle">保存小满专用 Token</h2>
+  <p>仅显示这一次。请妥善保存，所有电脑都使用这一份 Token。</p>
+  <input type="text" id="petToken" readonly autocomplete="off" spellcheck="false" aria-label="小满专用 Token" class="mono">
+  <div class="row"><button class="btn-primary" id="petCopy">复制 Token</button>
+    <button onclick="$('petSecret').close()">已保存，关闭</button></div>
+</dialog>
 <!-- dialogs -->
 <script><!-- scripts --></script>
 </body>

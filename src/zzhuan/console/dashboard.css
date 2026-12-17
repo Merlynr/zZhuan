@@ -146,6 +146,15 @@ dialog::backdrop{background:#020716ac;backdrop-filter:blur(6px)}
 .gate-form .row{font-size:12px}
 #gateErr{color:var(--error);min-height:26px;font-size:13px}
 .tab-panel,.grid,.list-item{min-width:0;overflow-wrap:anywhere}
+.pet-access{margin-bottom:var(--gap)}
+.pet-access p,.pet-access .muted{font-size:13px}
+.pet-access p{margin:10px 0}
+.pet-access p:last-child{margin-bottom:0}
+.pet-access strong{color:var(--primary)}
+.pet-account{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:14px 0;border-block-start:1px solid var(--border)}
+.pet-account small{display:block;margin-top:5px}
+.pet-account .pill{margin-left:8px}
+#petToken{width:100%;padding:10px;margin-bottom:14px}
 input,select{max-width:100%}
 #tab-rules>.grid{grid-template-columns:minmax(0,1.45fr) minmax(320px,1fr)}
 @media(max-width:1180px){

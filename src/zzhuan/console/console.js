@@ -554,8 +554,85 @@ async function runPrune(dry) {
     $('opsResult').textContent = JSON.stringify(d, null, 2); toast(dry ? '清理预览完成' : '过期清理完成');
   } catch (e) { toast(e.message, true); }
 }
+const petActions = {
+  enable: ['开启同步', '允许使用这份凭据的设备读取和合并已读、日记与计划名称？'],
+  disable: ['关闭同步', '停止该账号的同步？已合并的数据和原有行情权限会保留。'],
+  issue: ['生成专用 Token', '生成独立的小满 Token？持有者能查看持仓、交易记录和行情，并同步日记和已读。'],
+  rotate: ['重置 Token', '旧 Token 将立即失效。所有电脑需换用新 Token，原账号数据保留。继续吗？'],
+  revoke: ['停用 Token', '所有使用此 Token 的小满将断开连接。已有记录保留，重新生成后可继续使用。确认停用？']
+};
+let petBusy=false;
+async function changePetAccess(account,action){
+  if(petBusy||!confirm(account.name+'\n'+petActions[action][1]))return;
+  petBusy=true;
+  $('petAccounts').querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{
+    const result=await api('/v1/admin/pet-access',{method:'POST',
+      body:JSON.stringify({name:account.name,revision:account.revision,action})});
+    if(!signedIn())return;
+    if(result.token){
+      $('petToken').value=result.token;
+      $('petCopy').textContent='复制 Token';
+      $('petSecret').showModal();
+    }else toast('小满权限已更新');
+  }catch(e){
+    toast(e.message.startsWith('409 ')?'凭据状态已变化，请核对后重试':'操作未确认，请刷新查看最新授权状态',true);
+  }finally{
+    petBusy=false;
+    if(signedIn())try{await readStatus();}catch{toast('状态刷新失败，请稍后刷新',true);}
+    $('petAccounts')?.querySelectorAll('button').forEach(b=>b.disabled=false);
+  }
+}
+$('petSecret').onclose=()=>{$('petToken').value='';};
+$('petCopy').onclick=async()=>{
+  try{
+    await navigator.clipboard.writeText($('petToken').value);
+    $('petCopy').textContent='已复制';
+  }catch{
+    $('petToken').select();
+    $('petCopy').textContent='请手动复制';
+  }
+};
+function renderPetAccess(access){
+  $('petHost').textContent=location.protocol==='https:'?location.origin:'中台的 HTTPS 域名';
+  const box=$('petAccounts');
+  box.replaceChildren();
+  if(!access)return;
+  function row(account,managed){
+    const line=document.createElement('div');
+    line.className='pet-account';
+    const info=document.createElement('div');
+    const origin={upgrade:'升级时自动授权',admin:'中台设置',config:'配置文件'}[account.origin];
+    const note=managed?'独立账号，可读取行情、持仓与成交并同步数据，不能交易。':origin+(account.enabled?' · 沿用此凭据的原 Token':' · 仅调整多电脑同步权限');
+    const status=account.enabled?'已启用':managed?'未启用':'未授权';
+    info.innerHTML='<b>'+esc(managed?'小满专用 Token':account.name)+'</b><span class="pill '+(account.enabled?'ok':'warn')+'">'+status+'</span><small class="muted">'+note+'</small>';
+    const actions=document.createElement('div');
+    actions.className='row';
+    for(const key of managed?(account.enabled?['rotate','revoke']:['issue']):[account.enabled?'disable':'enable']){
+      const b=document.createElement('button');
+      b.className=key==='revoke'?'btn-err':key==='enable'||key==='issue'?'btn-primary':'';
+      b.textContent=petActions[key][0];
+      b.disabled=petBusy;
+      b.onclick=()=>changePetAccess(account,key);
+      actions.append(b);
+    }
+    line.append(info,actions);
+    box.append(line);
+  }
+  access.existing.forEach(c=>row(c,false));
+  if(access.managed)row(access.managed,true);
+  else box.append('配置文件已占用 xiaoman-console 名称，无法生成专用 Token。');
+}
 function renderCreds() {
-  const creds = STATE.overview?.credentials || [];
+  const access=STATE.overview?.pet_access;
+  renderPetAccess(access);
+  const creds = (STATE.overview?.credentials || []).map(c=>{
+    const grant=access?.existing.find(g=>g.name===c.name);
+    if(!grant)return c;
+    const scopes=c.scopes.filter(s=>s!=='pet:sync');
+    if(grant.enabled)scopes.push('pet:sync');
+    return {...c,scopes};
+  });
   $('credsBox').innerHTML = `<table><thead><tr><th>凭据名</th><th>Scopes</th><th>写来源</th><th>读来源</th></tr></thead><tbody>` +
     creds.map(c => `<tr><td><b>${esc(c.name)}</b></td><td>${esc(c.scopes.join(', '))}</td><td>${esc(c.allowed_write_sources.join(','))}</td><td>${esc(c.allowed_read_sources.join(','))}</td></tr>`).join('') + `</tbody></table>`;
 }

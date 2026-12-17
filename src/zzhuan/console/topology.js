@@ -47,7 +47,7 @@ function renderTopology(sources){
   add('mcp','外部 MCP',...labels.mcp.slice(1),o.external_mcp_servers.length?o.external_mcp_servers.length+' 个服务':'未配置',o.external_mcp_servers.length>0,'both');
   const petActs=Object.values(o.client_activity||{});
   const petTotal=petActs.reduce((n,a)=>n+(a.reads||0)+(a.trades||0),0);
-  const petConfigured=petActs.length>0||o.credentials.some(c=>c.name==='desktop-pet');
+  const petConfigured=petActs.length>0||o.pet_access?.managed?.enabled||o.pet_access?.existing?.some(c=>c.enabled)||o.credentials.some(c=>c.name==='desktop-pet');
   add('desktop-pet',...labels['desktop-pet'],petTotal?number(petTotal)+' 次交互':petConfigured?'已授权待连接':'未配置',petConfigured,'both',petTotal);
   const signature=JSON.stringify(nodes);
   if(signature===STATE.topology)return;
