@@ -221,7 +221,9 @@ def test_mcp_streamable_http_protocol_json_sse_and_session_lifecycle(tmp_path: P
             "search_memories",
             "dispatch_quest",
             "save_memory",
+            "sync_stock_position",
         }
+        assert tools["sync_stock_position"]["annotations"]["requiredScope"] == "mcp:write"
         assert tools["dispatch_quest"]["annotations"]["requiredScope"] == "mcp:write"
         assert tools["query_events"]["annotations"]["requiredScope"] == "events:read"
 

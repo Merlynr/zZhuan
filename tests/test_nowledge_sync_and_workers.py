@@ -222,7 +222,7 @@ def test_nowledge_filtering_and_early_stop_pagination() -> None:
                 push_min_importance=0.7,
             )
             res = await adapter.poll(cursor=None)
-            by_id = {ev.entity_id: ev for ev in res.events}
+            by_id = {ev.detail["memory_id"]: ev for ev in res.events}
             # Low-importance memory is retained silently (level=debug, retain_only=True)
             assert by_id["m-low"].level == "debug"
             assert by_id["m-low"].detail["retain_only"] is True

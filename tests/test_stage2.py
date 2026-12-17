@@ -119,6 +119,8 @@ def test_stock_web_sync_pagination_dedup_gap_backfill_and_restart_recovery(
     round_state = {"phase": "backfill"}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/positions":
+            return httpx.Response(200, json={"list": []})
         params = dict(request.url.params)
         requests_seen.append(
             (str(request.url.path), params, request.headers.get("Authorization"))
@@ -129,7 +131,7 @@ def test_stock_web_sync_pagination_dedup_gap_backfill_and_restart_recovery(
 
         cursor = params.get("cursor")
         if round_state["phase"] == "backfill":
-            if cursor is None:
+            if cursor == "initial":
                 return httpx.Response(
                     200,
                     json={

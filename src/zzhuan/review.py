@@ -78,6 +78,8 @@ class AiGatewayProtocol(Protocol):
 
 
 def _to_zone(zone: ZoneInfo | str) -> ZoneInfo:
+    if zone is timezone.utc:
+        return ZoneInfo("UTC")
     return zone if isinstance(zone, ZoneInfo) else ZoneInfo(zone)
 
 

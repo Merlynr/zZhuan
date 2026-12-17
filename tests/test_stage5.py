@@ -802,10 +802,12 @@ def test_stage5_full_e2e_implementation_plan_flow(tmp_path: Path) -> None:
     ai_payloads: list[dict[str, Any]] = []
 
     def upstream_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "stock-web.example.invalid" and request.url.path == "/api/positions":
+            return httpx.Response(200, json={"list": []})
         if request.url.host == "stock-web.example.invalid" and request.url.path == "/api/monitor/state":
             cursor = request.url.params.get("cursor")
             if stock_round["phase"] == "backfill":
-                assert cursor is None
+                assert cursor == "initial"
                 return httpx.Response(
                     200,
                     json={
