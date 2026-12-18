@@ -18,6 +18,8 @@ Plan = Annotated[str, Field(min_length=1, max_length=32)]
 Device = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Count = Annotated[int, Field(strict=True, ge=0, le=2**31 - 1)]
 Mask = Annotated[str, Field(pattern=r"^[0-9a-f]{1,72}$")]
+ItemId = Annotated[str, Field(min_length=1, max_length=64)]
+SlotId = Annotated[str, Field(min_length=1, max_length=32)]
 Total = Literal["visits", "review", "plan", "xp", "专注力", "自律力", "陪伴力", "程序员", "备考公"]
 
 
@@ -44,10 +46,23 @@ class Day(StrictModel):
     plans: list[Plan] = Field(max_length=256)
 
 
+class Exploration(StrictModel):
+    last_day: date | None = None
+    attempts: Count | None = None
+    total_attempts: Count | None = None
+    stardust: Count | None = None
+    pity: dict[ItemId, Count] | None = Field(default=None, max_length=16)
+    collection: dict[ItemId, Count] | None = Field(default=None, max_length=256)
+    equipped: dict[SlotId, ItemId] | None = Field(default=None, max_length=32)
+
+
 class Diary(StrictModel):
     days: dict[date, Day] = Field(min_length=1, max_length=90)
     past: dict[Total, Count]
     plans: dict[Plan, list[date]] = Field(max_length=4096)
+    first_met: date | None = None
+    explore_xp: Count | None = None
+    exploration: Exploration | None = None
 
 
 class SyncRequest(StrictModel):
@@ -67,8 +82,8 @@ def sync_pet(request: Request, body: SyncRequest,
     if body.diary is not None:
         if body.diary_version is None:
             raise HTTPException(422, "Missing diary version")
-        content = json.dumps(body.diary.model_dump(mode="json"), ensure_ascii=False,
-                             sort_keys=True, separators=(",", ":"))
+        content = json.dumps(body.diary.model_dump(mode="json", exclude_none=True),
+                             ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if len(content.encode()) > 2_000_000:
             raise HTTPException(413, "Diary too large")
     return request.app.state.db.sync_pet(

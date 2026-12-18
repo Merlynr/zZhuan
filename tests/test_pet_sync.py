@@ -81,3 +81,96 @@ def test_stale_writer_receives_current_diary_and_restart_retains_version(tmp_pat
     with TestClient(create_app(settings(tmp_path))) as client:
         assert client.post(PATH, headers=auth(), json={"diary_version": version}).json() == {
             **second, "diary": diary("study")}
+
+
+def test_optional_exploration_fields_and_validation(tmp_path):
+    with TestClient(create_app(settings(tmp_path))) as client:
+        def post(name="a", **kwargs):
+            return client.post(PATH, json=kwargs, headers=auth(name))
+
+        for bad in (
+            {**diary("a"), "first_met": "not-a-date"},
+            {**diary("a"), "explore_xp": -1},
+            {**diary("a"), "explore_xp": True},
+            {**diary("a"), "exploration": {"unknown_field": 1}},
+            {**diary("a"), "exploration": {"stardust": -5}},
+        ):
+            assert post(diary_version="", diary=bad).status_code == 422
+
+        payload = {
+            **diary("a"),
+            "first_met": "2026-12-10",
+            "explore_xp": 42,
+            "exploration": {
+                "last_day": "2026-12-18",
+                "attempts": 2,
+                "total_attempts": 5,
+                "stardust": 12,
+                "pity": {"rare": 2, "epic": 5},
+                "collection": {"acorn": 1},
+                "equipped": {"head": "acorn"},
+            },
+        }
+        res = post(diary_version="", diary=payload)
+        assert res.status_code == 200
+        stale = post(diary_version="", diary=diary("b"))
+        assert stale.status_code == 200
+        assert stale.json()["diary"] == payload
+
+
+def test_sync_pet_merges_optional_fields_and_preserves_v2217(tmp_path):
+    with TestClient(create_app(settings(tmp_path))) as client:
+        def post(**kwargs):
+            return client.post(PATH, json=kwargs, headers=auth()).json()
+
+        first_payload = {
+            **diary("a"),
+            "first_met": "2026-12-10",
+            "explore_xp": 50,
+            "exploration": {
+                "last_day": "2026-12-17",
+                "attempts": 2,
+                "total_attempts": 10,
+                "stardust": 15,
+                "pity": {"rare": 3},
+                "collection": {"acorn": 1},
+                "equipped": {"head": "acorn"},
+            },
+        }
+        first = post(diary_version="", diary=first_payload)
+
+        second_payload = {
+            **diary("a"),
+            "first_met": "2026-12-15",
+            "explore_xp": 20,
+            "exploration": {
+                "last_day": "2026-12-18",
+                "attempts": 1,
+                "total_attempts": 12,
+                "stardust": 10,
+                "pity": {"rare": 1, "epic": 2},
+                "collection": {"bell": 2},
+                "equipped": {"head": "bell"},
+            },
+        }
+        second = post(diary_version=first["diary_version"], diary=second_payload)
+        merged = post(diary_version="")["diary"]
+        assert merged["first_met"] == "2026-12-10"
+        assert merged["explore_xp"] == 50
+        assert merged["exploration"] == {
+            "last_day": "2026-12-18",
+            "attempts": 1,
+            "total_attempts": 12,
+            "stardust": 15,
+            "pity": {"rare": 3, "epic": 2},
+            "collection": {"acorn": 1, "bell": 2},
+            "equipped": {"head": "bell"},
+        }
+
+        # v2.2.17 client without optional fields must not wipe them out
+        third = post(diary_version=second["diary_version"], diary=diary("study"))
+        assert third["diary_version"] != second["diary_version"]
+        after_v2217 = post(diary_version="")["diary"]
+        assert after_v2217["first_met"] == "2026-12-10"
+        assert after_v2217["explore_xp"] == 50
+        assert after_v2217["exploration"] == merged["exploration"]

@@ -176,6 +176,116 @@ def _date_bounds_to_ts(date_from: date | None, date_to: date | None, zone: ZoneI
     return start_ts, end_ts
 
 
+def _parse_iso_date(value: Any) -> date | None:
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _non_neg_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _merge_int_dict(a: Any, b: Any) -> dict[str, int] | None:
+    if not isinstance(a, dict) and not isinstance(b, dict):
+        return None
+    merged: dict[str, int] = {}
+    for source in (a, b):
+        if isinstance(source, dict):
+            for k, v in source.items():
+                val = _non_neg_int(v)
+                if isinstance(k, str) and val is not None:
+                    merged[k] = max(merged.get(k, 0), val)
+    return merged
+
+
+def _merge_exploration(existing: Any, incoming: Any) -> dict[str, Any] | None:
+    """Merge exploration dicts monotonically across devices/versions."""
+    if not isinstance(existing, dict) and not isinstance(incoming, dict):
+        return None
+    a = existing if isinstance(existing, dict) else {}
+    b = incoming if isinstance(incoming, dict) else {}
+
+    merged: dict[str, Any] = {}
+    day_a = _parse_iso_date(a.get("last_day"))
+    day_b = _parse_iso_date(b.get("last_day"))
+    att_a = _non_neg_int(a.get("attempts"))
+    att_b = _non_neg_int(b.get("attempts"))
+
+    if day_a is not None and day_b is not None:
+        if day_a > day_b:
+            merged["last_day"] = day_a.isoformat()
+            if att_a is not None:
+                merged["attempts"] = att_a
+        elif day_b > day_a:
+            merged["last_day"] = day_b.isoformat()
+            if att_b is not None:
+                merged["attempts"] = att_b
+        else:
+            merged["last_day"] = day_a.isoformat()
+            atts = [x for x in (att_a, att_b) if x is not None]
+            if atts:
+                merged["attempts"] = max(atts)
+    elif day_a is not None or day_b is not None:
+        chosen_day = day_a if day_a is not None else day_b
+        assert chosen_day is not None
+        merged["last_day"] = chosen_day.isoformat()
+        chosen_att = att_a if day_a is not None else att_b
+        if chosen_att is not None:
+            merged["attempts"] = chosen_att
+    else:
+        atts = [x for x in (att_a, att_b) if x is not None]
+        if atts:
+            merged["attempts"] = max(atts)
+
+    for int_key in ("total_attempts", "stardust"):
+        vals = [v for v in (_non_neg_int(a.get(int_key)), _non_neg_int(b.get(int_key))) if v is not None]
+        if vals:
+            merged[int_key] = max(vals)
+
+    for dict_key in ("pity", "collection"):
+        dict_val = _merge_int_dict(a.get(dict_key), b.get(dict_key))
+        if dict_val is not None:
+            merged[dict_key] = dict_val
+
+    if isinstance(b.get("equipped"), dict):
+        merged["equipped"] = dict(b["equipped"])
+    elif isinstance(a.get("equipped"), dict):
+        merged["equipped"] = dict(a["equipped"])
+
+    return merged
+
+
+def _merge_diary_optional_fields(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Preserve earliest valid first_met, max explore_xp, and merged exploration."""
+    merged = dict(incoming)
+
+    dates = [d for d in (_parse_iso_date(existing.get("first_met")), _parse_iso_date(incoming.get("first_met"))) if d is not None]
+    if dates:
+        merged["first_met"] = min(dates).isoformat()
+    else:
+        merged.pop("first_met", None)
+
+    xps = [x for x in (_non_neg_int(existing.get("explore_xp")), _non_neg_int(incoming.get("explore_xp"))) if x is not None]
+    if xps:
+        merged["explore_xp"] = max(xps)
+    else:
+        merged.pop("explore_xp", None)
+
+    exploration = _merge_exploration(existing.get("exploration"), incoming.get("exploration"))
+    if exploration is not None:
+        merged["exploration"] = exploration
+    else:
+        merged.pop("exploration", None)
+
+    return merged
+
+
 class Database:
     """SQLite storage managing events, sync cursors, and delivery tasks in one store."""
 
@@ -628,6 +738,9 @@ class Database:
                         if row:
                             result["diary"] = json.loads(row["content"])
                     elif diary is not None:
+                        if row:
+                            merged = _merge_diary_optional_fields(json.loads(row["content"]), json.loads(diary))
+                            diary = json.dumps(merged, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                         version = hashlib.sha256(diary.encode()).hexdigest()
                         conn.execute("""INSERT INTO pet_diaries(owner,version,content) VALUES(?,?,?)
                             ON CONFLICT(owner) DO UPDATE SET version=excluded.version,content=excluded.content""",
